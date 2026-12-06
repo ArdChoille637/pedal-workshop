@@ -6,7 +6,7 @@ WHY: the extractions were produced by a vision model in one pass and never
 checked against anything. This script measures what can be measured WITHOUT
 ground truth — internal consistency — and turns "574 awaiting review" into a
 ranked queue. It does NOT measure whether a value was read correctly; that needs
-the golden set (docs/handoff-fable-review-and-research.md, reply §2.4).
+the golden set (private notes: handoff-fable-review-and-research.md, reply §2.4).
 
 What it checks, per schematic:
   pin_coverage     pins placed in a net ÷ pins the parts declare (0..1)

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Pick the 12-schematic pilot for the extraction-accuracy golden set.
 
-Protocol: docs/fable-reply-v1.md §2.4 (pilot = 12, later folded into the 60-schematic
+Protocol: private notes: fable-reply-v1.md §2.4 (pilot = 12, later folded into the 60-schematic
 golden set). The pilot's job is to catch systematic failure modes cheaply, so the draw is
 seeded + constrained rather than purely random:
 

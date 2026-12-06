@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Score extractions against hand-made truth sheets (the pilot / golden set).
 
-Protocol: docs/fable-reply-v1.md §2.4, with the revised tiers in
-docs/handoff-fable-review-and-research.md (v3).
+Protocol: private notes: fable-reply-v1.md §2.4, with the revised tiers in
+private notes: handoff-fable-review-and-research.md (v3).
 
 INPUT  (a folder, e.g. docs/research/pilot/)
   <slug>.truth.csv   ref,type,value        — read from the IMAGE, never from the extraction

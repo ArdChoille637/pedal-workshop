@@ -6,8 +6,8 @@
 | **Status** | v2 — ready to relay; not yet run |
 | **Version** | 2 |
 | **Updated** | 2026-11-11 |
-| **Supersedes** | prompt D1 in [`fable-reply-v1.md`](fable-reply-v1.md) §5.4 (kept there as the raw original) |
-| **Parent** | [`handoff-fable-review-and-research.md`](handoff-fable-review-and-research.md) |
+| **Supersedes** | prompt D1 in `fable-reply-v1.md` (private) §5.4 (kept there as the raw original) |
+| **Parent** | `handoff-fable-review-and-research.md` (private) |
 
 > **LIVING DOCUMENT.** Fold each batch reply's lessons back here, bump the version,
 > and log it below. Outputs of this prompt contain third-party schematic titles and
