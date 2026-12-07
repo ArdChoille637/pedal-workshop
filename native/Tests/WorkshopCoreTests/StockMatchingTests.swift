@@ -65,6 +65,37 @@ import Testing
         #expect(!isReady(bom, []))
     }
 
+    private func listing(_ componentId: Int, price: Double, inStock: Bool = true) -> SupplierListing {
+        SupplierListing(
+            id: Int(price * 100), supplierId: 1, componentId: componentId, sku: "SKU", title: "",
+            price: price, currency: "USD", inStock: inStock, url: nil, lastChecked: "")
+    }
+
+    @Test func shoppingListBuysOnlyTheShortfallAtTheCheapestPrice() {
+        let bom = [row(1, "TL072"), row(2, "TL072"), row(3, "TL072"), row(4, "PT2399")]
+        let stock = [part(1, "TL072", quantity: 1)]
+        let prices = [listing(1, price: 0.9), listing(1, price: 0.5),
+                      listing(1, price: 0.1, inStock: false)]
+
+        let list = BuildAnalyzer.shoppingList(for: bom, components: stock, listings: prices)
+
+        #expect(list.lines.map(\.value) == ["PT2399", "TL072"])
+        #expect(list.lines.map(\.quantity) == [1, 2])
+        #expect(list.unpricedCount == 1)
+        #expect(list.total?.amount == 1.0)
+    }
+
+    @Test func shoppingListSkipsOptionalPartsButKeepsTheEnclosure() {
+        var optional = row(1, "1N4148", category: "diode")
+        optional.isOptional = 1
+        let bom = [optional, row(2, "125B", category: "enclosure")]
+
+        let list = BuildAnalyzer.shoppingList(for: bom, components: [], listings: [])
+
+        #expect(list.lines.map(\.value) == ["125B"])
+        #expect(list.total?.amount == nil)
+    }
+
     @Test func changingThePartDropsTheOldLink() {
         let linked = row(1, "10k", category: "resistor", link: 3)
 

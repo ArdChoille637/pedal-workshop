@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Pedal Workshop Contributors
 // https://github.com/ArdChoille637/pedal-workshop
 
+import AppKit
 import SwiftUI
 import WorkshopCore
 
@@ -150,6 +151,10 @@ struct ProjectDetailView: View {
                 }
             }
 
+            if !loading && !bomItems.isEmpty {
+                shoppingSection
+            }
+
             Section("Bill of Materials (\(bomItems.count))") {
                 if loading {
                     ProgressView()
@@ -227,6 +232,64 @@ struct ProjectDetailView: View {
         }
         .task {
             await reloadBOM()
+        }
+    }
+
+    @ViewBuilder
+    private var shoppingSection: some View {
+        let list = BuildAnalyzer.shoppingList(
+            for: bomItems, components: store.components, listings: store.supplierListings)
+
+        Section("Shopping List (\(list.lines.count))") {
+            if list.lines.isEmpty {
+                Text("Nothing to buy. You have every required part.")
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(list.lines) { line in
+                    HStack {
+                        Text("\(line.quantity) ×")
+                            .font(.system(.body, design: .monospaced))
+                            .frame(width: 40, alignment: .trailing)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(line.value).font(.system(.body, design: .monospaced))
+                            Text(([line.category] + line.references).joined(separator: " · "))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        priceView(line)
+                    }
+                }
+                HStack {
+                    if let total = list.total {
+                        Text("Total \(total.amount.formatted(.currency(code: total.currency)))")
+                            .font(.headline)
+                    }
+                    if list.unpricedCount > 0 {
+                        Text("\(list.unpricedCount) without a saved price")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Copy List") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(list.text(title: project.name), forType: .string)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func priceView(_ line: ShoppingLine) -> some View {
+        if let listing = line.listing, let cost = line.cost {
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(cost.formatted(.currency(code: listing.currency)))
+                    .font(.system(.body, design: .monospaced))
+                if let name = store.suppliers.first(where: { $0.id == listing.supplierId })?.name {
+                    Text(name).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        } else {
+            Text("no saved price").font(.caption2).foregroundStyle(.tertiary)
         }
     }
 

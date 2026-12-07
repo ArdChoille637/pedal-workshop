@@ -110,6 +110,47 @@ public struct BuildAnalyzer: Sendable {
         return result
     }
 
+    // MARK: - Shopping list
+
+    /// What to buy to build one project, using the same matching rule as the
+    /// build tiers. Optional rows are left out. The enclosure is included,
+    /// because it has to be bought even though it doesn't block readiness.
+    public static func shoppingList(
+        for bom: [BOMItem],
+        components: [Component],
+        listings: [SupplierListing]
+    ) -> ShoppingList {
+        let stock = stockLevels(components)
+        let byId  = componentsById(components)
+        let rows  = Dictionary(grouping: bom.filter { $0.isOptional == 0 }) {
+            stockKey(for: $0, byId: byId)
+        }
+
+        var lines: [ShoppingLine] = []
+        for (key, items) in rows.sorted(by: { ($0.key.category, $0.key.value) < ($1.key.category, $1.key.value) }) {
+            let toBuy = items.reduce(0) { $0 + $1.quantity } - stock[key, default: 0]
+            guard toBuy > 0, let first = items.first else { continue }
+
+            // A linked row is bought as the part it is linked to.
+            let linked = items.lazy.compactMap { $0.componentId.flatMap { byId[$0] } }.first
+            let matching = Set(components
+                .filter { stockKey(category: $0.category, value: $0.value) == key }
+                .map(\.id))
+            let cheapest = listings
+                .filter { $0.inStock && $0.componentId.map(matching.contains) == true }
+                .min { $0.price < $1.price }
+
+            lines.append(ShoppingLine(
+                category:   linked?.category ?? first.category,
+                value:      linked?.value ?? first.value,
+                references: items.compactMap(\.reference),
+                quantity:   toBuy,
+                listing:    cheapest
+            ))
+        }
+        return ShoppingList(lines: lines)
+    }
+
     // MARK: - Matching rule
 
     private static func stockKey(category: String, value: String) -> StockKey {
@@ -360,6 +401,44 @@ public struct BuildAnalyzer: Sendable {
         }
 
         return BuildTiers(ready: ready, arna13: arna13, arna4Plus: arna4p)
+    }
+}
+
+// MARK: - Shopping list types
+
+public struct ShoppingLine: Identifiable, Sendable {
+    public let category: String
+    public let value: String
+    public let references: [String]
+    public let quantity: Int
+    /// Cheapest saved in-stock listing for this part, if any.
+    public let listing: SupplierListing?
+
+    public var id: String { "\(category)|\(value)" }
+    public var cost: Double? { listing.map { $0.price * Double(quantity) } }
+}
+
+public struct ShoppingList: Sendable {
+    public let lines: [ShoppingLine]
+
+    public var unpricedCount: Int { lines.filter { $0.listing == nil }.count }
+
+    /// Sum of the priced lines; nil when none are priced or currencies differ.
+    public var total: (amount: Double, currency: String)? {
+        let currencies = Set(lines.compactMap { $0.listing?.currency })
+        guard currencies.count == 1, let currency = currencies.first else { return nil }
+        return (lines.compactMap(\.cost).reduce(0, +), currency)
+    }
+
+    /// Plain text for pasting into an order or a note.
+    public func text(title: String) -> String {
+        let body = lines.map { line in
+            var row = "\(line.quantity) × \(line.value) \(line.category)"
+            if !line.references.isEmpty { row += " (\(line.references.joined(separator: ", ")))" }
+            if let sku = line.listing?.sku { row += " — \(sku)" }
+            return row
+        }
+        return (["Shopping list: \(title)"] + body).joined(separator: "\n")
     }
 }
 
