@@ -39,7 +39,7 @@ public final class WorkshopStore {
     // Private reference to the file-backed data layer.
     // All calls to `store` hop to the LocalDataStore actor's serial executor,
     // so mutations are always thread-safe even though we `await` them on MainActor.
-    private let store = LocalDataStore.shared
+    private let store: LocalDataStore
 
     // MARK: – Published state
 
@@ -98,9 +98,15 @@ public final class WorkshopStore {
     // MARK: – Initialisation
 
     private init() {
+        store = .shared
         // Migrate any API key that was previously stored in UserDefaults.
         // This is a one-time migration; after it runs the key lives in the Keychain.
         KeychainHelper.migrateFromDefaults(key: "mouser_api_key")
+    }
+
+    /// For tests: a store backed by its own data directory.
+    init(store: LocalDataStore) {
+        self.store = store
     }
 
     // MARK: – Load all data
@@ -272,6 +278,26 @@ public final class WorkshopStore {
     }
 
     // MARK: – BOM CRUD
+
+    /// The BOM rows of one project. Returns an empty list and sets `error`
+    /// if they can't be read.
+    public func bomItems(for project: Project) async -> [BOMItem] {
+        do {
+            return try await store.fetchBOMItems(projectId: project.id)
+        } catch {
+            self.error = error.localizedDescription
+            return []
+        }
+    }
+
+    public func updateBOMItem(_ item: BOMItem) async {
+        do {
+            _ = try await store.updateBOMItem(item)
+            await recomputeTiers()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
 
     public func addBOMItem(_ form: BOMItemForm, to project: Project) async {
         do {

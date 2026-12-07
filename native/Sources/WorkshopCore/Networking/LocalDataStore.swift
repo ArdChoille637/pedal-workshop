@@ -29,8 +29,8 @@ import Foundation
 
 public actor LocalDataStore: Sendable {
 
-    // Shared singleton — use this everywhere.
-    // If you need test isolation, create a separate instance instead.
+    // Shared singleton — use this everywhere in the app.
+    // Tests use init(directory:) so they never touch the user's real data.
     public static let shared = LocalDataStore()
 
     // MARK: – Codec
@@ -76,17 +76,22 @@ public actor LocalDataStore: Sendable {
 
     // MARK: – Application Support directory
 
-    // The directory is created here once; subsequent accesses are pure URL math.
+    private let appSupportDir: URL
+
     // Force-unwrap of `urls(for:in:)` is safe — this call cannot fail on macOS/iOS.
-    private let appSupportDir: URL = {
+    private init() {
         let base = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask
         ).first!
-        let dir = base.appendingPathComponent("PedalWorkshop", isDirectory: true)
+        self.init(directory: base.appendingPathComponent("PedalWorkshop", isDirectory: true))
+    }
+
+    /// Keeps all JSON files in `directory`, creating it if needed.
+    init(directory: URL) {
         // createDirectory is idempotent when withIntermediateDirectories: true
         do {
             try FileManager.default.createDirectory(
-                at: dir, withIntermediateDirectories: true, attributes: nil
+                at: directory, withIntermediateDirectories: true, attributes: nil
             )
         } catch {
             // In practice this cannot fail for a user-writable directory.
@@ -94,10 +99,8 @@ public actor LocalDataStore: Sendable {
             // with a clear DataError.missingResource message.
             assertionFailure("Could not create app support directory: \(error)")
         }
-        return dir
-    }()
-
-    private init() {}
+        appSupportDir = directory
+    }
 
     // MARK: – Path helpers
 

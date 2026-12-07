@@ -16,13 +16,22 @@ public struct BOMItemFormView: View {
     @Environment(\.dismiss) var dismiss
 
     let project: Project
+    /// The row being edited, or nil when adding a new one.
+    let editing: BOMItem?
 
-    @State private var form = BOMItemForm()
+    @State private var form: BOMItemForm
     @State private var saving = false
     @State private var linkSearch = ""
 
-    public init(project: Project) {
+    public init(project: Project, editing: BOMItem? = nil) {
         self.project = project
+        self.editing = editing
+        _form = State(initialValue: editing.map(BOMItemForm.init(from:)) ?? BOMItemForm())
+    }
+
+    /// A saved row may carry a category the picker doesn't list; keep it selectable.
+    private var categories: [String] {
+        kBOMCategories.contains(form.category) ? kBOMCategories : kBOMCategories + [form.category]
     }
 
     public var body: some View {
@@ -32,7 +41,7 @@ public struct BOMItemFormView: View {
                 Section("BOM Item") {
                     TextField("Reference (e.g. R1, C3, IC1…)", text: $form.reference)
                     Picker("Category", selection: $form.category) {
-                        ForEach(kBOMCategories, id: \.self) { cat in
+                        ForEach(categories, id: \.self) { cat in
                             Text(cat.capitalized).tag(cat)
                         }
                     }
@@ -104,13 +113,13 @@ public struct BOMItemFormView: View {
                     }
                 }
             }
-            .navigationTitle("Add BOM Item to \(project.name)")
+            .navigationTitle(editing == nil ? "Add BOM Item to \(project.name)" : "Edit BOM Item")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Add") { save() }
+                    Button(editing == nil ? "Add" : "Save") { save() }
                         .disabled(form.value.trimmingCharacters(in: .whitespaces).isEmpty || saving)
                 }
             }
@@ -129,7 +138,11 @@ public struct BOMItemFormView: View {
     private func save() {
         saving = true
         Task {
-            await store.addBOMItem(form, to: project)
+            if let editing {
+                await store.updateBOMItem(form.applied(to: editing))
+            } else {
+                await store.addBOMItem(form, to: project)
+            }
             dismiss()
         }
     }

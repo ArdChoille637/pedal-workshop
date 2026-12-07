@@ -23,6 +23,7 @@ features into the app. The app never imports or invokes a `pipeline/` module.
 ## Build
 ```sh
 cd native && ./launch.sh     # xcodegen (if needed) → build → install to /Applications → launch
+cd native && swift test      # WorkshopCore tests (use a temporary data folder, never your own)
 ```
 The Xcode project is generated from `native/project.yml` by **XcodeGen** and is
 gitignored — `project.yml` is the source of truth. macOS-only (one target,

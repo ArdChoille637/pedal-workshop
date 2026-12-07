@@ -72,6 +72,29 @@ public struct BOMItemForm: Sendable {
     public var componentId: Int? = nil
 
     public init() {}
+
+    public init(from item: BOMItem) {
+        self.reference   = item.reference ?? ""
+        self.category    = item.category
+        self.value       = item.value
+        self.quantity    = item.quantity
+        self.notes       = item.notes ?? ""
+        self.isOptional  = item.isOptional != 0
+        self.componentId = item.componentId
+    }
+
+    /// `item` with this form's fields; its id, project and creation date are kept.
+    public func applied(to item: BOMItem) -> BOMItem {
+        var updated = item
+        updated.reference   = reference.nilIfEmpty
+        updated.category    = category
+        updated.value       = value
+        updated.quantity    = quantity
+        updated.notes       = notes.nilIfEmpty
+        updated.isOptional  = isOptional ? 1 : 0
+        updated.componentId = componentId
+        return updated
+    }
 }
 
 // MARK: – Utility

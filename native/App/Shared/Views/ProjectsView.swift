@@ -135,6 +135,7 @@ struct ProjectDetailView: View {
     @State private var bomItems: [BOMItem] = []
     @State private var loading = true
     @State private var showingAddBOM = false
+    @State private var editingItem: BOMItem?
 
     var body: some View {
         List {
@@ -170,13 +171,21 @@ struct ProjectDetailView: View {
                             }
                             Spacer()
                             bomStatusView(item)
+                            Button {
+                                editingItem = item
+                            } label: {
+                                Image(systemName: "pencil")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Edit this item")
+                        }
+                        .contextMenu {
+                            Button("Edit…") { editingItem = item }
+                            Button("Delete", role: .destructive) { delete(item) }
                         }
                         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                             Button(role: .destructive) {
-                                Task {
-                                    await store.deleteBOMItem(item)
-                                    bomItems.removeAll { $0.id == item.id }
-                                }
+                                delete(item)
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
@@ -208,14 +217,28 @@ struct ProjectDetailView: View {
                     Task { await reloadBOM() }
                 }
         }
+        .sheet(item: $editingItem) { item in
+            BOMItemFormView(project: project, editing: item)
+                .environment(store)
+                .onDisappear {
+                    Task { await reloadBOM() }
+                }
+        }
         .task {
+            await reloadBOM()
+        }
+    }
+
+    private func delete(_ item: BOMItem) {
+        Task {
+            await store.deleteBOMItem(item)
             await reloadBOM()
         }
     }
 
     private func reloadBOM() async {
         loading = true
-        bomItems = (try? await LocalDataStore.shared.fetchBOMItems(projectId: project.id)) ?? []
+        bomItems = await store.bomItems(for: project)
         loading = false
     }
 
