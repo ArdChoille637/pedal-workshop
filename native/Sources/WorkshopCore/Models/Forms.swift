@@ -70,6 +70,8 @@ public struct BOMItemForm: Sendable {
     public var notes: String = ""
     public var isOptional: Bool = false
     public var componentId: Int? = nil
+    /// Set when the user picks an inventory part in this editing session.
+    public var pickedLink = false
 
     public init() {}
 
@@ -83,6 +85,15 @@ public struct BOMItemForm: Sendable {
         self.componentId = item.componentId
     }
 
+    /// True when saving would remove the inventory link: the part's value or
+    /// category changed and the user hasn't picked a part since. A link kept
+    /// across such a change would count the wrong stock.
+    public func dropsLink(of item: BOMItem) -> Bool {
+        guard !pickedLink, componentId != nil, componentId == item.componentId else { return false }
+        return BuildAnalyzer.normalizeValue(value) != BuildAnalyzer.normalizeValue(item.value)
+            || BuildAnalyzer.normalizeValue(category) != BuildAnalyzer.normalizeValue(item.category)
+    }
+
     /// `item` with this form's fields; its id, project and creation date are kept.
     public func applied(to item: BOMItem) -> BOMItem {
         var updated = item
@@ -92,7 +103,7 @@ public struct BOMItemForm: Sendable {
         updated.quantity    = quantity
         updated.notes       = notes.nilIfEmpty
         updated.isOptional  = isOptional ? 1 : 0
-        updated.componentId = componentId
+        updated.componentId = dropsLink(of: item) ? nil : componentId
         return updated
     }
 }

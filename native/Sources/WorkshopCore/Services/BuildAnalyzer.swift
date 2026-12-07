@@ -12,6 +12,7 @@ import Foundation
 /// All matching is performed against a ``StockKey`` (category + normalised value),
 /// so minor formatting differences in supplier data or user input do not cause
 /// false "missing" results.
+/// A BOM row linked to an inventory part counts that part's stock instead.
 ///
 /// ## Tier Definitions
 /// | Tier | Missing-part count | Array |
@@ -44,20 +45,10 @@ public struct BuildAnalyzer: Sendable {
         bomItems: [BOMItem],
         components: [Component]
     ) -> BuildTiers {
-        // Build a stock lookup keyed on normalised (category, value) pairs.
-        var stock: [StockKey: Int] = [:]
-        for c in components {
-            let key = StockKey(
-                category: normalizeValue(c.category),
-                value:    normalizeValue(c.value)
-            )
-            stock[key, default: 0] += c.quantity
-        }
-
         return classifyProjects(
             projects:  projects,
             bomItems:  bomItems,
-            stock:     stock,
+            components: components,
             listings:  nil
         )
     }
@@ -84,21 +75,72 @@ public struct BuildAnalyzer: Sendable {
         components: [Component],
         listings: [String: [SupplierSearchResult]]
     ) -> BuildTiers {
-        var stock: [StockKey: Int] = [:]
-        for c in components {
-            let key = StockKey(
-                category: normalizeValue(c.category),
-                value:    normalizeValue(c.value)
-            )
-            stock[key, default: 0] += c.quantity
-        }
-
         return classifyProjects(
             projects:  projects,
             bomItems:  bomItems,
-            stock:     stock,
+            components: components,
             listings:  listings
         )
+    }
+
+    // MARK: - Per-row availability
+
+    /// Stock on hand for each row of one project's BOM, keyed by BOM item id,
+    /// using the same matching rule as ``analyze(projects:bomItems:components:)``.
+    /// Rows with no matching inventory part are absent from the result.
+    public static func availability(
+        of bom: [BOMItem],
+        components: [Component]
+    ) -> [Int: PartAvailability] {
+        let stock = stockLevels(components)
+        let byId  = componentsById(components)
+        // Required rows that use the same part share one pile of stock.
+        var demand: [StockKey: Int] = [:]
+        for item in bom where isRequired(item) {
+            demand[stockKey(for: item, byId: byId), default: 0] += item.quantity
+        }
+
+        var result: [Int: PartAvailability] = [:]
+        for item in bom {
+            let key = stockKey(for: item, byId: byId)
+            guard let onHand = stock[key] else { continue }
+            let needed = isRequired(item) ? demand[key, default: item.quantity] : item.quantity
+            result[item.id] = PartAvailability(onHand: onHand, isEnough: onHand >= needed)
+        }
+        return result
+    }
+
+    // MARK: - Matching rule
+
+    private static func stockKey(category: String, value: String) -> StockKey {
+        StockKey(category: normalizeValue(category), value: normalizeValue(value))
+    }
+
+    /// The stock a BOM row draws from: the inventory part it is linked to, if
+    /// any, otherwise whatever matches its own category and value.
+    private static func stockKey(for item: BOMItem, byId: [Int: Component]) -> StockKey {
+        if let id = item.componentId, let linked = byId[id] {
+            return stockKey(category: linked.category, value: linked.value)
+        }
+        return stockKey(category: item.category, value: item.value)
+    }
+
+    private static func stockLevels(_ components: [Component]) -> [StockKey: Int] {
+        var stock: [StockKey: Int] = [:]
+        for c in components {
+            stock[stockKey(category: c.category, value: c.value), default: 0] += c.quantity
+        }
+        return stock
+    }
+
+    private static func componentsById(_ components: [Component]) -> [Int: Component] {
+        Dictionary(components.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// Optional rows and the enclosure never hold up a build.
+    private static func isRequired(_ item: BOMItem) -> Bool {
+        item.isOptional == 0 &&
+        item.category.trimmingCharacters(in: .whitespaces).lowercased() != "enclosure"
     }
 
     // MARK: - Summary
@@ -205,14 +247,16 @@ public struct BuildAnalyzer: Sendable {
     /// - Parameters:
     ///   - projects: Projects to classify.
     ///   - bomItems: All BOM rows (will be filtered per project).
-    ///   - stock: Pre-built normalised stock lookup.
+    ///   - components: Current on-hand stock.
     ///   - listings: Optional supplier listings dictionary; `nil` disables cost annotation.
     private static func classifyProjects(
         projects: [Project],
         bomItems: [BOMItem],
-        stock: [StockKey: Int],
+        components: [Component],
         listings: [String: [SupplierSearchResult]]?
     ) -> BuildTiers {
+        let stock = stockLevels(components)
+        let byId  = componentsById(components)
         var ready:  [ProjectBuildStatus] = []
         var arna13: [ProjectBuildStatus] = []
         var arna4p: [ProjectBuildStatus] = []
@@ -224,22 +268,14 @@ public struct BuildAnalyzer: Sendable {
 
             var missing: [MissingPart] = []
 
-            // Optional rows never demote a build. The enclosure is likewise
-            // excluded from the ARNA (missing-part) count — it's sourced
-            // separately and shouldn't gate build readiness. Aggregate the
-            // remaining demand per normalized StockKey first so duplicate BOM
-            // lines can't each claim the full on-hand quantity.
-            let required = bom.filter {
-                $0.isOptional == 0 &&
-                $0.category.trimmingCharacters(in: .whitespaces).lowercased() != "enclosure"
-            }
+            // Optional rows and the enclosure don't count (see isRequired).
+            // Aggregate the remaining demand per StockKey first so duplicate
+            // BOM lines can't each claim the full on-hand quantity.
+            let required = bom.filter(isRequired)
             var demand: [StockKey: Int] = [:]
             var representative: [StockKey: BOMItem] = [:]
             for item in required {
-                let key = StockKey(
-                    category: normalizeValue(item.category),
-                    value:    normalizeValue(item.value)
-                )
+                let key = stockKey(for: item, byId: byId)
                 demand[key, default: 0] += item.quantity
                 if representative[key] == nil { representative[key] = item }
             }
@@ -325,6 +361,14 @@ public struct BuildAnalyzer: Sendable {
 
         return BuildTiers(ready: ready, arna13: arna13, arna4Plus: arna4p)
     }
+}
+
+// MARK: - PartAvailability
+
+/// How one BOM row stands against inventory.
+public struct PartAvailability: Equatable, Sendable {
+    public let onHand: Int
+    public let isEnough: Bool
 }
 
 // MARK: - StockKey

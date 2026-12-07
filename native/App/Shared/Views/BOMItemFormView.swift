@@ -72,6 +72,10 @@ public struct BOMItemFormView: View {
                             Button("Clear") { form.componentId = nil; linkSearch = "" }
                                 .buttonStyle(.borderless).foregroundStyle(.red)
                         }
+                        if let editing, form.dropsLink(of: editing) {
+                            Text("You changed the part, so saving removes this link. Click Clear to pick another.")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
                     } else {
                         // Search field — results appear only when there is text
                         TextField("Search inventory…", text: $linkSearch)
@@ -89,6 +93,7 @@ public struct BOMItemFormView: View {
                             ForEach(filteredLinkComponents.prefix(20)) { comp in
                                 Button {
                                     form.componentId = comp.id
+                                    form.pickedLink  = true
                                     form.category    = comp.category
                                     if form.value.isEmpty { form.value = comp.value }
                                     linkSearch = ""          // collapse results after selection

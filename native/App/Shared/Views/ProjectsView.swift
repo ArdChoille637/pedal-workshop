@@ -156,6 +156,7 @@ struct ProjectDetailView: View {
                 } else if bomItems.isEmpty {
                     Text("No BOM items").foregroundStyle(.secondary)
                 } else {
+                    let levels = BuildAnalyzer.availability(of: bomItems, components: store.components)
                     ForEach(bomItems) { item in
                         HStack {
                             if let ref = item.reference {
@@ -170,7 +171,7 @@ struct ProjectDetailView: View {
                                 Text(item.category).font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            bomStatusView(item)
+                            bomStatusView(levels[item.id])
                             Button {
                                 editingItem = item
                             } label: {
@@ -243,30 +244,18 @@ struct ProjectDetailView: View {
     }
 
     @ViewBuilder
-    private func bomStatusView(_ item: BOMItem) -> some View {
-        // Try direct component link first, then fall back to category+value match
-        let matched: Component? = {
-            if let cid = item.componentId,
-               let comp = store.components.first(where: { $0.id == cid }) {
-                return comp
-            }
-            return store.components.first {
-                $0.category == item.category &&
-                $0.value.lowercased() == item.value.lowercased()
-            }
-        }()
-
-        if let comp = matched {
+    private func bomStatusView(_ level: PartAvailability?) -> some View {
+        if let level {
             HStack(spacing: 4) {
                 Circle()
-                    .fill(comp.quantity >= item.quantity ? Color.green : Color.orange)
+                    .fill(level.isEnough ? Color.green : Color.orange)
                     .frame(width: 8, height: 8)
-                Text("\(comp.quantity)")
+                Text("\(level.onHand)")
                     .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(comp.quantity >= item.quantity ? .green : .orange)
+                    .foregroundStyle(level.isEnough ? .green : .orange)
             }
         } else {
-            Text("unlinked").font(.caption2).foregroundStyle(.tertiary)
+            Text("not in inventory").font(.caption2).foregroundStyle(.tertiary)
         }
     }
 }
