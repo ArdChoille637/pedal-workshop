@@ -12,16 +12,7 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.PedalWorkshop">
 
-        <activity
-            android:name=".ui.MainActivity"
-            android:exported="true"
-            android:label="@string/app_name"
-            android:theme="@style/Theme.PedalWorkshop">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
+        <!-- No launcher activity yet: the UI has not been written. -->
     </application>
 
 </manifest>

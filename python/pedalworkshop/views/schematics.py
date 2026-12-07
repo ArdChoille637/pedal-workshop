@@ -5,8 +5,10 @@
 Empty state offers a folder chooser (FilePicker.get_directory_path) that indexes
 the folder into the schematics collection. Image files show an inline thumbnail;
 PDFs show a document icon. Clicking a card opens a detail dialog with the larger
-image, or an "Open" button (page.launch_url) for PDFs.
+image, or an "Open" button for PDFs.
 """
+
+from pathlib import Path
 
 import flet as ft
 
@@ -27,10 +29,14 @@ def _index_folder(app, path):
     if not path:
         return
     store = app.store
-    store.set_setting("schematics_folder", path)
-    store.index_schematics_folder(path)
-    _ui.snack(app.page, "Indexed schematics folder.")
-    app.render()
+
+    def index():
+        store.set_setting("schematics_folder", path)
+        store.index_schematics_folder(path)
+        _ui.snack(app.page, "Indexed schematics folder.")
+        app.render()
+
+    _ui.attempt(app.page, index)
 
 
 def _choose_folder(app):
@@ -55,6 +61,11 @@ def _empty_state(app):
             horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=12,
         ),
     )
+
+
+def _open_file(page, schem):
+    # as_uri() escapes "#", "%" and "?" in file names.
+    _ui.open_url(page, Path(schem.file_path).absolute().as_uri())
 
 
 def _detail_dialog(app, schem):
@@ -85,11 +96,11 @@ def _detail_dialog(app, schem):
     if not is_image:
         actions.insert(0, ft.FilledButton(
             "Open PDF", icon=ft.Icons.OPEN_IN_NEW,
-            on_click=lambda e: page.launch_url("file://" + schem.file_path)))
+            on_click=lambda e: _open_file(page, schem)))
     else:
         actions.insert(0, ft.TextButton(
             "Open externally", icon=ft.Icons.OPEN_IN_NEW,
-            on_click=lambda e: page.launch_url("file://" + schem.file_path)))
+            on_click=lambda e: _open_file(page, schem)))
 
     dlg = ft.AlertDialog(
         modal=True,

@@ -6,24 +6,13 @@
 
 package com.pedalworkshop.domain
 
-/** Key used to match BOM demand against on-hand stock (normalized category + value). */
-data class StockKey(val category: String, val value: String)
-
-/** Cheapest known in-stock source for a missing part (populated when listings supplied). */
-data class CheapestSource(
-    val supplier: String,
-    val price: Double,
-    val inStock: Boolean,
-)
-
 /** A part the project needs but doesn't have enough of on hand. */
 data class MissingPart(
     val bomItemId: Int,
     val reference: String?,
     val category: String,
     val value: String,
-    val shortfall: Int,
-    val cheapestSource: CheapestSource? = null,
+    val shortfall: Long,
 )
 
 /** Readiness tier for a single project. */
@@ -38,7 +27,6 @@ data class ProjectBuildStatus(
     val bomCount: Int,
     val missingCount: Int,
     val missingParts: List<MissingPart>,
-    val estimatedCost: Double? = null,
 ) {
     val tier: BuildTier
         get() = when (missingCount) {
@@ -61,7 +49,7 @@ data class BuildTiers(
 
 /** Flat dashboard headline numbers. */
 data class DashboardSummary(
-    val totalComponents: Int = 0,
+    val totalComponents: Long = 0,
     val totalUniqueParts: Int = 0,
     val totalProjects: Int = 0,
     val activeBuilds: Int = 0,

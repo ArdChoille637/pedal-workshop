@@ -17,6 +17,8 @@ modules don't each have to know the details:
 
 import flet as ft
 
+from ..storage import StorageError
+
 
 # --------------------------------------------------------------- compat shims
 def _install_layout_compat():
@@ -114,6 +116,35 @@ def pick_directory(page: ft.Page, on_pick, dialog_title: str = "Choose folder"):
         on_pick(path)
 
     page.run_task(_run)
+
+
+# ------------------------------------------------------------------ actions
+def open_url(page: ft.Page, url: str) -> None:
+    """Open a web or file link in the default app."""
+    async def _go():
+        await ft.UrlLauncher().launch_url(url)
+
+    page.run_task(_go)
+
+
+def attempt(page: ft.Page, work) -> None:
+    """Run ``work()`` and show a data-file problem instead of crashing the window."""
+    try:
+        work()
+    except (StorageError, OSError) as exc:
+        snack(page, str(exc))
+
+
+def parse_count(text, default: int, minimum: int):
+    """Whole number typed by the user; blank gives ``default``, anything else None."""
+    text = (text or "").strip()
+    if not text:
+        return default
+    try:
+        number = int(text)
+    except ValueError:
+        return None
+    return number if number >= minimum else None
 
 
 # ---------------------------------------------------------------- misc widgets

@@ -2,26 +2,30 @@
 # Copyright (c) 2026 Pedal Workshop Contributors
 """Projects view: master list + a detail panel.
 
-The detail panel shows the selected project's readiness tier and missing parts
-(computed by build_analyzer.analyze on just that project) and its BOM items,
+The detail panel shows the selected project's readiness tier, its missing parts
+(both from one build_analyzer.analyze call per render) and its BOM items,
 with add/edit/delete for BOM rows and a "New project" dialog.
 
 The selected project id is tracked on the app. Arriving from the dashboard sets
 ``app.pending_project_id``, which we consume once to auto-open that project.
 """
 
+from dataclasses import replace
+
 import flet as ft
 
 from ..models import Project, BOMItem
-from ..build_analyzer import analyze
+from ..build_analyzer import FINISHED_STATUSES, analyze
+from ..part_value import part_key
+from ..storage import StorageError
 from . import _ui
 
 _STATUSES = ["design", "prototype", "production"]
 
 _TIER_META = {
-    "ready": ("Ready to build", ft.Colors.GREEN),
-    "arna13": ("ARNA 1-3", ft.Colors.AMBER),
-    "arna4plus": ("ARNA 4+", ft.Colors.RED),
+    "ready": ("Ready to Build", ft.Colors.GREEN),
+    "arna13": ("Almost Ready", ft.Colors.AMBER),
+    "arna4plus": ("Needs Parts", ft.Colors.RED),
 }
 
 
@@ -36,21 +40,6 @@ def _selected_id(app):
 def _select(app, pid):
     app._proj_selected = pid  # type: ignore[attr-defined]
     app.render()
-
-
-def _status_for_project(app, project):
-    """Return (tier_key, ProjectBuildStatus|None) for a single project."""
-    store = app.store
-    bom = store.list_bom_items(project_id=project.id)
-    components = store.list_components()
-    tiers = analyze([project], bom, components)
-    if tiers.ready:
-        return "ready", tiers.ready[0]
-    if tiers.arna13:
-        return "arna13", tiers.arna13[0]
-    if tiers.arna4plus:
-        return "arna4plus", tiers.arna4plus[0]
-    return None, None  # no BOM rows
 
 
 # =====================================================================
@@ -77,12 +66,17 @@ def _project_dialog(app):
             error.value = "Name is required."
             page.update()
             return
-        created = store.add_project(Project(
-            id=0, name=name, slug="",
-            status=f_status.value or "design",
-            effect_type=(f_type.value or "").strip() or None,
-            description=(f_desc.value or "").strip() or None,
-        ))
+        try:
+            created = store.add_project(Project(
+                id=0, name=name, slug="",
+                status=f_status.value or "design",
+                effect_type=(f_type.value or "").strip() or None,
+                description=(f_desc.value or "").strip() or None,
+            ))
+        except (StorageError, OSError) as exc:
+            error.value = str(exc)
+            page.update()
+            return
         _ui.close_dialog(page, dlg)
         _select(app, created.id)
 
@@ -108,10 +102,8 @@ def _delete_project_dialog(app, project):
     store = app.store
 
     def do_delete(e):
-        store.delete_project(project.id)
         _ui.close_dialog(page, dlg)
-        if getattr(app, "_proj_selected", None) == project.id:
-            app._proj_selected = None  # type: ignore[attr-defined]
+        _ui.attempt(page, lambda: store.delete_project(project.id))
         app.render()
 
     dlg = ft.AlertDialog(
@@ -150,12 +142,6 @@ def _bom_dialog(app, project, existing=None):
                       value=bool(existing.is_optional) if is_edit else False)
     error = ft.Text("", color=ft.Colors.RED, size=12)
 
-    def _qty():
-        try:
-            return max(1, int(str(f_qty.value).strip() or 1))
-        except ValueError:
-            return 1
-
     def save(e):
         cat = (f_cat.value or "").strip()
         val = (f_val.value or "").strip()
@@ -163,20 +149,28 @@ def _bom_dialog(app, project, existing=None):
             error.value = "Category and Value are required."
             page.update()
             return
-        if is_edit:
-            existing.reference = (f_ref.value or "").strip() or None
-            existing.category = cat
-            existing.value = val
-            existing.quantity = _qty()
-            existing.is_optional = 1 if f_opt.value else 0
-            store.update_bom_item(existing)
-        else:
-            store.add_bom_item(BOMItem(
-                id=0, project_id=project.id,
-                reference=(f_ref.value or "").strip() or None,
-                category=cat, value=val, quantity=_qty(),
-                is_optional=1 if f_opt.value else 0,
-            ))
+        qty = _ui.parse_count(f_qty.value, default=1, minimum=1)
+        if qty is None:
+            error.value = "Quantity must be a whole number, 1 or more."
+            page.update()
+            return
+        fields = dict(
+            reference=(f_ref.value or "").strip() or None,
+            category=cat, value=val, quantity=qty,
+            is_optional=1 if f_opt.value else 0,
+        )
+        try:
+            if is_edit:
+                # A changed part must not keep counting the old part's stock.
+                if part_key(cat, val) != part_key(existing.category, existing.value):
+                    fields["component_id"] = None
+                store.update_bom_item(replace(existing, **fields))
+            else:
+                store.add_bom_item(BOMItem(id=0, project_id=project.id, **fields))
+        except (StorageError, OSError) as exc:
+            error.value = str(exc)
+            page.update()
+            return
         _ui.close_dialog(page, dlg)
         app.render()
 
@@ -209,8 +203,8 @@ def _delete_bom_dialog(app, item):
     store = app.store
 
     def do_delete(e):
-        store.delete_bom_item(item.id)
         _ui.close_dialog(page, dlg)
+        _ui.attempt(page, lambda: store.delete_bom_item(item.id))
         app.render()
 
     dlg = ft.AlertDialog(
@@ -230,10 +224,10 @@ def _delete_bom_dialog(app, item):
 # =====================================================================
 # Panels
 # =====================================================================
-def _project_list(app, projects, selected_id):
+def _project_list(app, projects, selected_id, status_by_id):
     tiles = []
     for p in projects:
-        tier_key, _status = _status_for_project(app, p)
+        tier_key, _status = status_by_id.get(p.id, (None, None))
         if tier_key:
             _label, color = _TIER_META[tier_key]
         else:
@@ -269,13 +263,16 @@ def _project_list(app, projects, selected_id):
     )
 
 
-def _readiness_banner(tier_key, status):
+def _readiness_banner(project, tier_key, status):
     if tier_key is None:
+        if project.status in FINISHED_STATUSES:
+            note = "Finished projects are not checked against stock."
+        else:
+            note = "No required parts listed yet. Add parts to see readiness."
         return ft.Container(
             padding=12, border_radius=10,
             bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.ON_SURFACE_VARIANT),
-            content=ft.Text("No BOM rows yet -- add parts to compute readiness.",
-                            color=ft.Colors.ON_SURFACE_VARIANT),
+            content=ft.Text(note, color=ft.Colors.ON_SURFACE_VARIANT),
         )
     label, color = _TIER_META[tier_key]
     if status.missing_count == 0:
@@ -371,7 +368,7 @@ def _bom_section(app, project):
     )
 
 
-def _detail_panel(app, project):
+def _detail_panel(app, project, status_by_id):
     if project is None:
         return ft.Container(
             expand=True, alignment=ft.alignment.center,
@@ -384,7 +381,7 @@ def _detail_panel(app, project):
             ),
         )
 
-    tier_key, status = _status_for_project(app, project)
+    tier_key, status = status_by_id.get(project.id, (None, None))
 
     header = ft.Row(
         [
@@ -408,7 +405,7 @@ def _detail_panel(app, project):
     controls = [header]
     if project.description:
         controls.append(ft.Text(project.description, color=ft.Colors.ON_SURFACE_VARIANT))
-    controls.append(_readiness_banner(tier_key, status))
+    controls.append(_readiness_banner(project, tier_key, status))
     missing = _missing_section(status)
     if missing is not None:
         controls.append(missing)
@@ -425,6 +422,13 @@ def build(app):
     store = app.store
     projects = store.list_projects()
     projects.sort(key=lambda p: p.name.lower())
+    tiers = analyze(projects, store.list_bom_items(), store.list_components())
+    status_by_id = {
+        s.project_id: (key, s)
+        for key, group in (("ready", tiers.ready), ("arna13", tiers.arna13),
+                           ("arna4plus", tiers.arna4plus))
+        for s in group
+    }
 
     selected_id = _selected_id(app)
     selected = None
@@ -435,9 +439,9 @@ def build(app):
 
     return ft.Row(
         [
-            _project_list(app, projects, selected_id),
+            _project_list(app, projects, selected_id, status_by_id),
             ft.VerticalDivider(width=1),
-            _detail_panel(app, selected),
+            _detail_panel(app, selected, status_by_id),
         ],
         expand=True, vertical_alignment=ft.CrossAxisAlignment.START,
     )

@@ -1,44 +1,15 @@
 # SPDX-License-Identifier: MIT
-"""Tests for the Build Analyzer (normalize_value + tier classification)."""
+"""Build Analyzer tests. The last part mirrors StockMatchingTests.swift."""
 
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from pedalworkshop.build_analyzer import normalize_value, analyze, summary
+from pedalworkshop.build_analyzer import analyze, summary
 from pedalworkshop.models import Component, Project, BOMItem
-
-
-# ---------------------------------------------------------------- normalize
-def test_normalize_european_shorthand():
-    assert normalize_value("4k7") == "4.7k"
-    assert normalize_value("2n2") == "2.2n"
-    assert normalize_value("1m5") == "1.5m"
-
-
-def test_normalize_bare_r_suffix():
-    assert normalize_value("470r") == "470"
-    assert normalize_value("470R") == "470"
-
-
-def test_normalize_ohm_word_and_case():
-    assert normalize_value("10K Ohm") == "10k"
-    assert normalize_value("10k ohm") == "10k"
-    assert normalize_value("470 ohms") == "470"
-
-
-def test_normalize_unicode_ohm_sign():
-    assert normalize_value("470Ω") == "470"      # Ω OHM SIGN
-    assert normalize_value("10kΩ") == "10k"      # Ω greek capital omega
-
-
-def test_normalize_stray_r_after_multiplier():
-    assert normalize_value("4.7kr") == "4.7k"
-
-
-def test_normalize_trims_and_lowercases():
-    assert normalize_value("  TL072  ") == "tl072"
 
 
 # ------------------------------------------------------------ helper builders
@@ -46,8 +17,8 @@ def _comp(cid, category, value, qty):
     return Component(id=cid, category=category, value=value, quantity=qty, min_quantity=0)
 
 
-def _bom(bid, pid, category, value, qty=1, is_optional=0, reference=None):
-    return BOMItem(id=bid, project_id=pid, category=category, value=value,
+def _bom(bid, pid, category, value, qty=1, is_optional=0, reference=None, link=None):
+    return BOMItem(id=bid, project_id=pid, category=category, value=value, component_id=link,
                    quantity=qty, is_optional=is_optional, reference=reference)
 
 
@@ -97,10 +68,9 @@ def test_enclosure_case_insensitive_exclusion():
     project = Project(id=1, name="P", slug="p")
     boms = [
         _bom(1, 1, " Enclosure ", "1590B", 1),  # trimmed+lowered -> excluded
+        _bom(2, 1, "resistor", "10k", 1),
     ]
-    comps = []
-    tiers = analyze([project], boms, comps)
-    # Only row is the enclosure, which is excluded -> 0 missing -> Ready.
+    tiers = analyze([project], boms, [_comp(1, "resistor", "10k", 1)])
     assert len(tiers.ready) == 1
 
 
@@ -170,3 +140,62 @@ def test_summary_counts():
     assert s.active_builds == 1         # prototype
     assert s.low_stock_count == 1
     assert s.ready_count == 1
+
+
+# -------------------------------------------------- linked and shared stock
+PROJECT = Project(id=1, name="P", slug="p")
+
+
+def _missing(boms, comps, project=PROJECT):
+    """(value, shortfall) of each missing part, or None when in no tier."""
+    tiers = analyze([project], boms, comps)
+    for status in tiers.ready + tiers.arna13 + tiers.arna4plus:
+        return [(m.value, m.shortfall) for m in status.missing_parts]
+    return None
+
+
+def test_linked_substitute_counts():
+    assert _missing([_bom(1, 1, "ic", "JRC4558", link=7)], [_comp(7, "ic", "TL072", 2)]) == []
+
+
+def test_missing_substitute_is_named_after_the_linked_part():
+    assert _missing([_bom(1, 1, "ic", "JRC4558", link=7)],
+                    [_comp(7, "ic", "TL072", 0)]) == [("TL072", 1)]
+
+
+def test_dangling_link_matches_by_text():
+    assert _missing([_bom(1, 1, "ic", "TL072", link=99)], [_comp(7, "ic", "tl072", 1)]) == []
+
+
+def test_linked_row_uses_only_the_linked_part():
+    stock = [_comp(1, "capacitor", "100nF", 0), _comp(2, "capacitor", "100nF", 50)]
+    assert _missing([_bom(1, 1, "capacitor", "100nF", link=1)], stock) == [("100nF", 1)]
+
+
+def test_unlinked_rows_get_what_linked_rows_leave():
+    stock = [_comp(1, "capacitor", "100nF", 2), _comp(2, "capacitor", "100nF", 1)]
+    linked = _bom(1, 1, "capacitor", "100nF", 2, link=1)
+    assert _missing([linked, _bom(2, 1, "capacitor", "0.1uF", 1)], stock) == []
+    assert _missing([linked, _bom(2, 1, "capacitor", "0.1uF", 2)], stock) == [("0.1uF", 1)]
+
+
+def test_linked_and_unlinked_rows_of_one_part_are_one_line():
+    boms = [_bom(1, 1, "ic", "TL072", link=1), _bom(2, 1, "ic", "tl072")]
+    assert _missing(boms, [_comp(1, "ic", "TL072", 1)]) == [("TL072", 1)]
+
+
+@pytest.mark.parametrize("status", ["complete", "archived"])
+def test_finished_projects_are_in_no_tier(status):
+    done = Project(id=1, name="P", slug="p", status=status)
+    assert _missing([_bom(1, 1, "ic", "TL072")], [_comp(1, "ic", "TL072", 1)], done) is None
+
+
+def test_project_without_required_parts_is_not_ready():
+    assert _missing([_bom(1, 1, "enclosure", "125B"), _bom(2, 1, "diode", "LED", is_optional=1)], []) is None
+
+
+def test_negative_quantities_do_not_cancel_real_ones():
+    stock = [_comp(1, "ic", "TL072", 1), _comp(2, "ic", "PT2399", -3)]
+    boms = [_bom(1, 1, "ic", "TL072"), _bom(2, 1, "ic", "PT2399", 2), _bom(3, 1, "ic", "PT2399", -2)]
+    assert _missing(boms, stock) == [("PT2399", 2)]
+    assert summary(stock, [], analyze([], [], [])).total_components == 1

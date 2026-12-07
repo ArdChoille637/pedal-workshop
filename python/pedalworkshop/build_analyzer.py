@@ -1,25 +1,18 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Pedal Workshop Contributors
-"""Build Analyzer -- readiness-tier classification.
+"""Build Analyzer: sorts projects into readiness tiers. Pure computation.
 
-This is a straight port of ``BuildAnalyzer`` from the native macOS app
-(WorkshopCore/Services). It runs entirely in-memory; no network calls.
+Port of ``BuildAnalyzer.analyze`` in the macOS app (WorkshopCore/Services).
 
-Matching is done against a StockKey = (normalize_value(category),
-normalize_value(value)) so minor formatting differences (e.g. "10K Ohm" vs
-"10k") do not create false "missing" results.
+Tiers, by number of missing parts:
+    0        -> ready
+    1..3     -> arna13
+    4+       -> arna4plus
 
-Tiers (by count of missing parts):
-    0        -> Ready
-    1..3     -> ARNA 1-3
-    4+       -> ARNA 4+
-
-The missing-part count EXCLUDES optional BOM rows and the enclosure -- both are
-sourced separately and do not gate build readiness.
+Optional rows and the enclosure never count as missing.
 """
 
-import re
-from typing import List, Dict, Tuple
+from typing import Dict, List, NamedTuple, Optional, Union
 
 from .models import (
     Component,
@@ -30,50 +23,84 @@ from .models import (
     BuildTiers,
     DashboardSummary,
 )
+from .part_value import PartKey, component_key, display_value, part_key
 
-# Pre-compiled regexes mirroring the Swift NSRegularExpression patterns.
-_RE_OHMS = re.compile(r"\s*ohms?\b")
-_RE_EURO_SHORTHAND = re.compile(r"^(\d+)([kmunpf])(\d+)$")
-_RE_STRAY_R = re.compile(r"([kmunpfhva])r$")
-_RE_BARE_R = re.compile(r"^(\d+(?:\.\d+)?)r$")
+# Built or dropped projects are not waiting for parts.
+FINISHED_STATUSES = ("complete", "archived")
 
-
-def normalize_value(raw: str) -> str:
-    """Canonicalise a component value string.
-
-    Transformations (in order), identical to the Swift implementation:
-      1. trim whitespace; lowercase.
-      2. replace unicode ohm signs (U+2126, U+03C9, U+03A9) with "ohm".
-      3. remove ``\\s*ohms?\\b``.
-      4. European shorthand ``^(\\d+)([kmunpf])(\\d+)$`` -> ``\\1.\\3\\2``
-         (e.g. "4k7" -> "4.7k").
-      5. ``([kmunpfhva])r$`` -> ``\\1`` (strip stray trailing r after a multiplier).
-      6. ``^(\\d+(?:\\.\\d+)?)r$`` -> ``\\1`` (bare "470r" -> "470").
-    """
-    s = (raw or "").strip().lower()
-
-    # 2. Unicode ohm signs -> the word "ohm" (so the ohm-stripper catches them).
-    s = s.replace("Ω", "ohm")  # OHM SIGN
-    s = s.replace("ω", "ohm")  # greek small omega
-    s = s.replace("Ω", "ohm")  # greek capital omega
-
-    # 3. Remove " ohms" / " ohm" (with optional preceding space).
-    s = _RE_OHMS.sub("", s)
-
-    # 4. European embedded-multiplier shorthand: "4k7" -> "4.7k".
-    s = _RE_EURO_SHORTHAND.sub(r"\1.\3\2", s)
-
-    # 5. Strip a stray trailing "r" after a multiplier suffix ("4.7kr" -> "4.7k").
-    s = _RE_STRAY_R.sub(r"\1", s)
-
-    # 6. Bare trailing "r" on a plain number is resistor shorthand ("470r" -> "470").
-    s = _RE_BARE_R.sub(r"\1", s)
-
-    return s
+# Where a row takes its parts from: one inventory part (its id) when the row is
+# linked to it or it is the only match, else every part with this key.
+_Source = Union[int, PartKey]
 
 
-def _stock_key(category: str, value: str) -> Tuple[str, str]:
-    return (normalize_value(category), normalize_value(value))
+class _Need(NamedTuple):
+    """The combined demand of all rows that share one source."""
+    items: List[BOMItem]
+    # Set when a row is linked, because the linked part is what gets bought.
+    linked: Optional[Component]
+    shortfall: int
+
+
+def _countable(quantity: int) -> int:
+    """Data files can be edited by hand; a negative number must not cancel real ones."""
+    return min(max(quantity, 0), 1_000_000_000)
+
+
+def _is_required(item: BOMItem) -> bool:
+    return item.is_optional == 0 and item.category.strip().lower() != "enclosure"
+
+
+class _StockIndex:
+    """The inventory, with each part's key worked out once."""
+
+    def __init__(self, components: List[Component]):
+        self.by_id: Dict[int, Component] = {}
+        self.key_by_id: Dict[int, PartKey] = {}
+        self.ids_by_key: Dict[PartKey, List[int]] = {}
+        for c in components:
+            if c.id in self.by_id:
+                continue
+            key = component_key(c)
+            self.by_id[c.id] = c
+            self.key_by_id[c.id] = key
+            self.ids_by_key.setdefault(key, []).append(c.id)
+
+    def source(self, item: BOMItem) -> _Source:
+        if item.component_id in self.by_id:
+            return item.component_id
+        key = part_key(item.category, item.value)
+        ids = self.ids_by_key.get(key, [])
+        return ids[0] if len(ids) == 1 else key
+
+    def needs(self, items: List[BOMItem]) -> List[_Need]:
+        """Rows for one exact part take from that part first. Rows that accept
+        any matching part share what is left. Sorted, so lists don't shuffle.
+        """
+        groups: Dict[_Source, List[BOMItem]] = {}
+        for item in items:
+            groups.setdefault(self.source(item), []).append(item)
+        demand = {source: sum(_countable(i.quantity) for i in rows)
+                  for source, rows in groups.items()}
+
+        def order(source: _Source):
+            if isinstance(source, int):
+                return self.key_by_id[source], source
+            return source, -1
+
+        needs = []
+        for source in sorted(groups, key=order):
+            rows = groups[source]
+            linked = None
+            if isinstance(source, int):
+                available = _countable(self.by_id[source].quantity)
+                if any(i.component_id == source for i in rows):
+                    linked = self.by_id[source]
+            else:
+                available = sum(
+                    max(0, _countable(self.by_id[cid].quantity) - demand.get(cid, 0))
+                    for cid in self.ids_by_key.get(source, []))
+            needs.append(_Need(rows, linked, max(0, demand[source] - available)))
+        return needs
 
 
 def analyze(
@@ -81,63 +108,40 @@ def analyze(
     bom_items: List[BOMItem],
     components: List[Component],
 ) -> BuildTiers:
-    """Classify every project into a readiness tier."""
-    # Build a normalised stock lookup: stock[key] += quantity.
-    stock: Dict[Tuple[str, str], int] = {}
-    for c in components:
-        key = _stock_key(c.category, c.value)
-        stock[key] = stock.get(key, 0) + c.quantity
+    """Sort projects into tiers.
 
-    ready: List[ProjectBuildStatus] = []
-    arna13: List[ProjectBuildStatus] = []
-    arna4plus: List[ProjectBuildStatus] = []
+    Each project is judged alone against the whole inventory. Finished projects,
+    and projects with no required parts listed, are in no tier.
+    """
+    stock = _StockIndex(components)
+    bom_by_project: Dict[int, List[BOMItem]] = {}
+    for item in bom_items:
+        bom_by_project.setdefault(item.project_id, []).append(item)
 
+    tiers = BuildTiers()
     for project in projects:
-        bom = [b for b in bom_items if b.project_id == project.id]
-        # Projects with no BOM rows cannot be classified -- skip.
-        if not bom:
+        bom = bom_by_project.get(project.id, [])
+        required = [item for item in bom if _is_required(item)]
+        if project.status in FINISHED_STATUSES or not required:
             continue
 
-        # Optional rows never demote a build; the enclosure is excluded from the
-        # missing-part (ARNA) count. Aggregate remaining demand per StockKey so
-        # duplicate BOM lines can't each claim the full on-hand quantity.
-        required = [
-            item
-            for item in bom
-            if item.is_optional == 0
-            and item.category.strip().lower() != "enclosure"
-        ]
-
-        demand: Dict[Tuple[str, str], int] = {}
-        representative: Dict[Tuple[str, str], BOMItem] = {}
-        for item in required:
-            key = _stock_key(item.category, item.value)
-            demand[key] = demand.get(key, 0) + item.quantity
-            if key not in representative:
-                representative[key] = item
-
-        missing: List[MissingPart] = []
-        # Stable iteration order (by category then value) so chips don't shuffle.
-        for key in sorted(demand.keys()):
-            needed = demand[key]
-            item = representative.get(key)
-            if item is None:
-                continue
-            on_hand = stock.get(key, 0)
-            shortfall = max(0, needed - on_hand)
-            if shortfall <= 0:
-                continue
-            missing.append(
-                MissingPart(
-                    bom_item_id=item.id,
-                    reference=item.reference,
-                    category=item.category,
-                    value=item.value,
-                    shortfall=shortfall,
-                )
+        missing = [
+            MissingPart(
+                bom_item_id=need.items[0].id,
+                reference=need.items[0].reference,
+                category=need.linked.category if need.linked else need.items[0].category,
+                value=display_value(need.linked) if need.linked else need.items[0].value,
+                shortfall=need.shortfall,
             )
-
-        status = ProjectBuildStatus(
+            for need in stock.needs(required) if need.shortfall > 0
+        ]
+        if not missing:
+            tier = tiers.ready
+        elif len(missing) <= 3:
+            tier = tiers.arna13
+        else:
+            tier = tiers.arna4plus
+        tier.append(ProjectBuildStatus(
             project_id=project.id,
             project_name=project.name,
             effect_type=project.effect_type,
@@ -145,19 +149,8 @@ def analyze(
             bom_count=len(bom),
             missing_count=len(missing),
             missing_parts=missing,
-        )
-
-        # Tier assignment. Ready/ARNA boundary is fixed at 0; the ARNA 1-3 / 4+
-        # boundary is the upper bound of the 1..3 range.
-        n = len(missing)
-        if n == 0:
-            ready.append(status)
-        elif 1 <= n <= 3:
-            arna13.append(status)
-        else:
-            arna4plus.append(status)
-
-    return BuildTiers(ready=ready, arna13=arna13, arna4plus=arna4plus)
+        ))
+    return tiers
 
 
 def summary(
@@ -166,7 +159,7 @@ def summary(
     tiers: BuildTiers,
 ) -> DashboardSummary:
     """Derive a flat DashboardSummary from already-computed tiers."""
-    total = sum(c.quantity for c in components)
+    total = sum(_countable(c.quantity) for c in components)
     low_stock = sum(1 for c in components if c.is_low_stock)
     active_statuses = {"prototype", "production"}
     active = sum(1 for p in projects if p.status in active_statuses)

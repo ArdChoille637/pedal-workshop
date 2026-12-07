@@ -89,9 +89,9 @@ def build(app):
 
     tier_row = ft.Row(
         [
-            _tier_section(app, "Ready", ft.Colors.GREEN, tiers.ready),
-            _tier_section(app, "ARNA 1-3", ft.Colors.AMBER, tiers.arna13),
-            _tier_section(app, "ARNA 4+", ft.Colors.RED, tiers.arna4plus),
+            _tier_section(app, "Ready to Build", ft.Colors.GREEN, tiers.ready),
+            _tier_section(app, "Almost Ready", ft.Colors.AMBER, tiers.arna13),
+            _tier_section(app, "Needs Parts", ft.Colors.RED, tiers.arna4plus),
         ],
         spacing=12,
         vertical_alignment=ft.CrossAxisAlignment.START,

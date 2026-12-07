@@ -14,6 +14,10 @@ from ..supplier_search import search_all
 from . import _ui
 
 
+# Position of this screen in the app's navigation rail.
+_RAIL_INDEX = 4
+
+
 def _state(app):
     st = getattr(app, "_price_state", None)
     if st is None:
@@ -28,41 +32,45 @@ def _run_search(app):
     query = (st["query"] or "").strip()
     if not query or st["searching"]:
         return
+    key = app.store.get_mouser_key() or ""
     st["searching"] = True
     st["results"] = None
     st["failures"] = []
     app.render()
 
-    store = app.store
-    key = store.get_mouser_key() or ""
-
     def worker():
-        try:
-            results, failures = search_all(query, key)
-        except Exception as exc:  # defensive: never let the thread die silently
-            results, failures = [], ["Search failed ({}).".format(exc)]
-        st["results"] = results
-        st["failures"] = failures
-        st["searching"] = False
-        # Re-render on the UI thread.
-        app.render()
+        results, failures = search_all(query, key)
 
-    runner = getattr(app.page, "run_thread", None)
-    if callable(runner):
-        runner(worker)
-    else:  # no threadpool available -> run inline (brief block).
-        worker()
+        async def done():
+            st["results"] = results
+            st["failures"] = failures
+            st["searching"] = False
+            # Rebuilding another screen would discard what is typed there.
+            if app.rail.selected_index == _RAIL_INDEX:
+                app.render()
+
+        app.page.run_task(done)  # back on the event loop
+
+    app.page.run_thread(worker)
+
+
+def _price_label(price, currency):
+    if price is None:
+        return "No price"
+    # Up to 4 decimals, because single resistors can cost less than a cent.
+    amount = "{:,.4f}".format(price)
+    amount = amount[:-2] + amount[-2:].rstrip("0")
+    return "$" + amount if currency == "USD" else "{} {}".format(amount, currency)
 
 
 def _result_card(app, r):
     page = app.page
     dot_color = ft.Colors.GREEN if r.in_stock else ft.Colors.ON_SURFACE_VARIANT
     stock_label = "In stock" if r.in_stock else "Check availability"
-    price_label = "${:.2f}".format(r.price) if r.price else "—"
 
     trailing = [
         ft.Column(
-            [ft.Text(price_label, weight=ft.FontWeight.BOLD, size=16),
+            [ft.Text(_price_label(r.price, r.currency), weight=ft.FontWeight.BOLD, size=16),
              ft.Row([ft.Container(width=8, height=8, border_radius=4, bgcolor=dot_color),
                      ft.Text(stock_label, size=11, color=ft.Colors.ON_SURFACE_VARIANT)],
                     spacing=4, tight=True)],
@@ -72,7 +80,7 @@ def _result_card(app, r):
     if r.url:
         trailing.append(
             ft.IconButton(ft.Icons.OPEN_IN_NEW, tooltip="Open on Mouser",
-                          on_click=(lambda e, url=r.url: page.launch_url(url)))
+                          on_click=(lambda e, url=r.url: _ui.open_url(page, url)))
         )
 
     return ft.Container(

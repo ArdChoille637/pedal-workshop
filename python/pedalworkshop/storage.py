@@ -6,6 +6,13 @@ Mirrors the native app's LocalDataStore: each collection is a JSON file in a
 per-user data directory. On first run the writable collections are seeded from
 the bundled seed JSONs (pedalworkshop/seeds/). Auto-increment integer ids.
 
+Rules that protect the user's data:
+  * A file that can't be read is left untouched, and every change to it fails
+    until it is repaired. A missing file means an empty collection.
+  * Sample parts and projects are written only when no user file exists at all.
+  * New ids skip ids that other files still refer to, so leftover rows never
+    attach themselves to a new record.
+
 Collections / files:
     components.json        (seeded from common_components.json)
     suppliers.json         (seeded from suppliers.json)
@@ -15,18 +22,19 @@ Collections / files:
     schematics.json        (starts empty; populated by folder picker)
     settings.json          (key/value; e.g. schematics_folder)
 
-Mouser API key: stored in the OS keyring via the `keyring` package if it is
-importable; otherwise it falls back to settings.json.
-    TRADEOFF: keyring keeps the secret out of a plaintext, world-readable file
-    and out of backups of the data dir. The settings.json fallback is
-    convenient and portable but stores the key in cleartext -- acceptable for a
-    single-user desktop tool, but the keyring path is preferred when available.
+Mouser API key: stored in the OS keyring when the `keyring` package has a
+working backend; otherwise in settings.json.
+    TRADEOFF: keyring keeps the secret out of a plaintext file and out of
+    backups of the data dir. The settings.json fallback stores the key in
+    cleartext, readable only by the user's own account.
 """
 
+import contextlib
 import json
 import datetime
+import os
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Iterable, Optional
 
 from .models import (
     Component,
@@ -36,21 +44,39 @@ from .models import (
     SupplierListing,
     Schematic,
 )
+from .part_value import component_key, part_key
 
 # ---------------------------------------------------------------------------
 # Optional secure key storage.
 # ---------------------------------------------------------------------------
 try:
     import keyring  # type: ignore
-    _HAS_KEYRING = True
+    import keyring.backends.fail
+    import keyring.backends.null
 except Exception:  # pragma: no cover - environment dependent
     keyring = None  # type: ignore
-    _HAS_KEYRING = False
 
 _KEYRING_SERVICE = "PedalWorkshop"
 _MOUSER_KEY_NAME = "mouser_api_key"
 
 _SEEDS_DIR = Path(__file__).resolve().parent / "seeds"
+
+_USER_FILES = ("components", "projects", "bom_items", "supplier_listings")
+
+
+class StorageError(Exception):
+    """A data file can't be read. The message names the file."""
+
+
+def _keyring_usable() -> bool:
+    """False without a real backend: "fail" refuses every call and "null" drops writes."""
+    if keyring is None:
+        return False
+    try:
+        return not isinstance(keyring.get_keyring(),
+                              (keyring.backends.fail.Keyring, keyring.backends.null.Keyring))
+    except Exception:
+        return False
 
 
 def _now_iso() -> str:
@@ -72,6 +98,10 @@ class Store:
     def __init__(self, data_dir: Optional[Path] = None):
         self.data_dir = Path(data_dir) if data_dir else default_data_dir()
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        # Earlier versions saved this file, which may hold the Mouser key,
+        # readable by other accounts.
+        with contextlib.suppress(OSError):
+            os.chmod(self._path("settings"), 0o600)
         self._seed_if_needed()
 
     # ------------------------------------------------------------------ paths
@@ -80,23 +110,26 @@ class Store:
 
     def _read_raw(self, name: str, default: Any) -> Any:
         p = self._path(name)
-        if not p.exists():
-            return default
         try:
             with p.open("r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            # Corrupt file -> quarantine and fall back to default.
-            try:
-                p.rename(p.with_suffix(".json.corrupt"))
-            except Exception:
-                pass
+                data = json.load(f)
+            if not isinstance(data, type(default)):
+                raise ValueError("unexpected content")
+            return data
+        except FileNotFoundError:
             return default
+        except (OSError, ValueError) as exc:
+            reason = getattr(exc, "strerror", None) or exc
+            raise StorageError(
+                "Could not read {} ({}). The file was left unchanged. Repair it or "
+                "restore a backup, then try again.".format(p, reason)) from exc
 
     def _write_raw(self, name: str, data: Any) -> None:
         p = self._path(name)
         tmp = p.with_suffix(".json.tmp")
-        with tmp.open("w", encoding="utf-8") as f:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.chmod(tmp, 0o600)  # covers a leftover temp file
             json.dump(data, f, indent=2, sort_keys=True)
         tmp.replace(p)  # atomic on same filesystem
 
@@ -129,9 +162,10 @@ class Store:
         the models need but the seeds omit (id, quantity, timestamps, slug).
         """
         ts = "2025-01-01T00:00:00"
+        first_run = not any(self._path(name).exists() for name in _USER_FILES)
 
         # --- components ---
-        if not self._path("components").exists():
+        if first_run:
             raw = self._load_seed("common_components.json", [])
             comps: List[Dict[str, Any]] = []
             for i, c in enumerate(raw, start=1):
@@ -162,7 +196,7 @@ class Store:
             self._write_raw("suppliers", sups)
 
         # --- projects + bom_items (from the combined sample_project seed) ---
-        if not self._path("projects").exists() and not self._path("bom_items").exists():
+        if first_run:
             raw = self._load_seed("sample_project.json", {})
             projects: List[Dict[str, Any]] = []
             bom_items: List[Dict[str, Any]] = []
@@ -201,21 +235,15 @@ class Store:
                         "is_optional": int(row.get("is_optional", 0) or 0),
                         "created_at": ts,
                     })
-            self._write_raw("projects", projects)
             self._write_raw("bom_items", bom_items)
-
-        # --- empty collections ---
-        if not self._path("supplier_listings").exists():
-            self._write_raw("supplier_listings", [])
-        if not self._path("schematics").exists():
-            self._write_raw("schematics", [])
-        if not self._path("settings").exists():
-            self._write_raw("settings", {})
+            self._write_raw("projects", projects)
 
     # --------------------------------------------------------------- id alloc
     @staticmethod
-    def _next_id(rows: List[Dict[str, Any]]) -> int:
-        return (max((int(r.get("id", 0)) for r in rows), default=0)) + 1
+    def _next_id(rows: List[Dict[str, Any]], also_used: Iterable[Optional[int]] = ()) -> int:
+        """`also_used` holds ids that other files still refer to."""
+        ids = [int(r.get("id", 0)) for r in rows] + [int(i) for i in also_used if i is not None]
+        return max(ids, default=0) + 1
 
     # =====================================================================
     # Components
@@ -231,7 +259,8 @@ class Store:
 
     def add_component(self, comp: Component) -> Component:
         rows = self._read_raw("components", [])
-        comp.id = self._next_id(rows)
+        references = self._read_raw("bom_items", []) + self._read_raw("supplier_listings", [])
+        comp.id = self._next_id(rows, (d.get("component_id") for d in references))
         ts = _now_iso()
         comp.created_at = comp.created_at or ts
         comp.updated_at = ts
@@ -244,13 +273,50 @@ class Store:
         comp.updated_at = _now_iso()
         for i, d in enumerate(rows):
             if int(d.get("id")) == comp.id:
+                # Before the component is saved: a row without a link still
+                # matches by value, but a wrong link counts the wrong stock.
+                self._unlink_rows(Component.from_dict(d), comp)
                 rows[i] = comp.to_dict()
                 break
         self._write_raw("components", rows)
 
+    def _unlink_rows(self, old: Component, new: Component) -> None:
+        """When a 10k part becomes a 47k part, rows that asked for 10k must not
+        follow it. Renamed parts and deliberate substitutes stay linked.
+        """
+        old_key, new_key = component_key(old), component_key(new)
+        if (not old_key.is_numeric or old_key == new_key
+                or not (new_key.is_numeric or new_key.category != old_key.category)):
+            return
+        bom = self._read_raw("bom_items", [])
+        stale = [d for d in bom if d.get("component_id") == old.id
+                 and part_key(d.get("category", ""), d.get("value", "")) == old_key]
+        for d in stale:
+            d["component_id"] = None
+        if stale:
+            self._write_raw("bom_items", bom)
+
     def delete_component(self, cid: int) -> None:
+        """Delete a part with its saved prices, and unlink parts-list rows.
+
+        Everything is read first, so an unreadable file stops the delete. After
+        the part itself is gone a failed clean-up is harmless: a link to a
+        missing part counts as no link, and its id is not used again.
+        """
         rows = [d for d in self._read_raw("components", []) if int(d.get("id")) != cid]
+        bom = self._read_raw("bom_items", [])
+        listings = self._read_raw("supplier_listings", [])
         self._write_raw("components", rows)
+
+        linked = [d for d in bom if d.get("component_id") == cid]
+        for d in linked:
+            d["component_id"] = None
+        kept = [d for d in listings if d.get("component_id") != cid]
+        with contextlib.suppress(OSError):
+            if linked:
+                self._write_raw("bom_items", bom)
+            if len(kept) < len(listings):
+                self._write_raw("supplier_listings", kept)
 
     def adjust_quantity(self, cid: int, delta: int) -> Optional[Component]:
         """Adjust inventory quantity by delta. Clamps to 0 (never negative)."""
@@ -285,7 +351,8 @@ class Store:
 
     def add_project(self, proj: Project) -> Project:
         rows = self._read_raw("projects", [])
-        proj.id = self._next_id(rows)
+        proj.id = self._next_id(
+            rows, (d.get("project_id") for d in self._read_raw("bom_items", [])))
         if not proj.slug:
             proj.slug = self._slugify(proj.name)
         ts = _now_iso()
@@ -305,10 +372,12 @@ class Store:
         self._write_raw("projects", rows)
 
     def delete_project(self, pid: int) -> None:
+        """Delete a project and its BOM items. The project goes first: rows left
+        over by a failed second write are never shown or reused.
+        """
         rows = [d for d in self._read_raw("projects", []) if int(d.get("id")) != pid]
-        self._write_raw("projects", rows)
-        # Cascade: remove that project's BOM items.
         bom = [d for d in self._read_raw("bom_items", []) if int(d.get("project_id")) != pid]
+        self._write_raw("projects", rows)
         self._write_raw("bom_items", bom)
 
     # =====================================================================
@@ -414,36 +483,29 @@ class Store:
 
     # ---- Mouser API key (secure) ----
     def get_mouser_key(self) -> Optional[str]:
-        if _HAS_KEYRING:
+        if _keyring_usable():
             try:
                 val = keyring.get_password(_KEYRING_SERVICE, _MOUSER_KEY_NAME)
                 if val:
                     return val
             except Exception:
                 pass
-        # Fallback: settings.json (plaintext -- see module docstring tradeoff).
         return self.get_setting(_MOUSER_KEY_NAME) or None
 
     def set_mouser_key(self, key: str) -> None:
+        """Save the key, or remove it when empty. Raises if the keyring refuses."""
         key = (key or "").strip()
-        if _HAS_KEYRING:
-            try:
-                if key:
-                    keyring.set_password(_KEYRING_SERVICE, _MOUSER_KEY_NAME, key)
-                else:
-                    try:
-                        keyring.delete_password(_KEYRING_SERVICE, _MOUSER_KEY_NAME)
-                    except Exception:
-                        pass
-                # Make sure no stale plaintext copy lingers.
-                if self.get_setting(_MOUSER_KEY_NAME):
-                    self.set_setting(_MOUSER_KEY_NAME, "")
-                return
-            except Exception:
-                pass
-        # Fallback path.
-        self.set_setting(_MOUSER_KEY_NAME, key)
+        if not _keyring_usable():
+            self.set_setting(_MOUSER_KEY_NAME, key)
+            return
+        has_plaintext_copy = bool(self.get_setting(_MOUSER_KEY_NAME))
+        if key:
+            keyring.set_password(_KEYRING_SERVICE, _MOUSER_KEY_NAME, key)
+        elif keyring.get_password(_KEYRING_SERVICE, _MOUSER_KEY_NAME) is not None:
+            keyring.delete_password(_KEYRING_SERVICE, _MOUSER_KEY_NAME)
+        if has_plaintext_copy:
+            self.set_setting(_MOUSER_KEY_NAME, "")
 
     def key_storage_backend(self) -> str:
         """Human-readable description of where the Mouser key is stored."""
-        return "OS keyring" if _HAS_KEYRING else "settings.json (plaintext)"
+        return "OS keyring" if _keyring_usable() else "settings.json (plaintext)"

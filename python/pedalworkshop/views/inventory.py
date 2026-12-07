@@ -2,13 +2,17 @@
 # Copyright (c) 2026 Pedal Workshop Contributors
 """Inventory view: searchable component list with inline +/- and CRUD dialogs.
 
-Filter state (search text, category, low-stock-only) is kept on the ``app``
-object so it survives the whole-view rebuilds that ``app.render()`` triggers.
+Filtering and +/- only replace the rows of the list, because ``app.render()``
+builds new controls: the search field would lose focus and the list would jump
+to the top. Filter state is kept on the ``app`` object so it survives renders.
 """
+
+from dataclasses import replace
 
 import flet as ft
 
 from ..models import Component
+from ..storage import StorageError
 from . import _ui
 
 
@@ -65,12 +69,6 @@ def _component_dialog(app, existing=None):
                            dense=True, width=420, multiline=True, min_lines=1, max_lines=3)
     error = ft.Text("", color=ft.Colors.RED, size=12)
 
-    def _to_int(field, default=0):
-        try:
-            return max(0, int(str(field.value).strip() or default))
-        except ValueError:
-            return default
-
     def save(e):
         cat = (f_category.value or "").strip()
         val = (f_value.value or "").strip()
@@ -78,25 +76,28 @@ def _component_dialog(app, existing=None):
             error.value = "Category and Value are required."
             page.update()
             return
-        if is_edit:
-            existing.category = cat
-            existing.value = val
-            existing.quantity = _to_int(f_qty)
-            existing.min_quantity = _to_int(f_min)
-            existing.package = (f_package.value or "").strip() or None
-            existing.mpn = (f_mpn.value or "").strip() or None
-            existing.location = (f_location.value or "").strip() or None
-            existing.notes = (f_notes.value or "").strip() or None
-            store.update_component(existing)
-        else:
-            store.add_component(Component(
-                id=0, category=cat, value=val,
-                quantity=_to_int(f_qty), min_quantity=_to_int(f_min),
-                package=(f_package.value or "").strip() or None,
-                mpn=(f_mpn.value or "").strip() or None,
-                location=(f_location.value or "").strip() or None,
-                notes=(f_notes.value or "").strip() or None,
-            ))
+        qty = _ui.parse_count(f_qty.value, default=0, minimum=0)
+        min_qty = _ui.parse_count(f_min.value, default=0, minimum=0)
+        if qty is None or min_qty is None:
+            error.value = "Quantities must be whole numbers, 0 or more."
+            page.update()
+            return
+        fields = dict(
+            category=cat, value=val, quantity=qty, min_quantity=min_qty,
+            package=(f_package.value or "").strip() or None,
+            mpn=(f_mpn.value or "").strip() or None,
+            location=(f_location.value or "").strip() or None,
+            notes=(f_notes.value or "").strip() or None,
+        )
+        try:
+            if is_edit:
+                store.update_component(replace(existing, **fields))
+            else:
+                store.add_component(Component(id=0, **fields))
+        except (StorageError, OSError) as exc:
+            error.value = str(exc)
+            page.update()
+            return
         _ui.close_dialog(page, dlg)
         app.render()
 
@@ -130,8 +131,8 @@ def _delete_dialog(app, comp):
     store = app.store
 
     def do_delete(e):
-        store.delete_component(comp.id)
         _ui.close_dialog(page, dlg)
+        _ui.attempt(page, lambda: store.delete_component(comp.id))
         app.render()
 
     dlg = ft.AlertDialog(
@@ -149,15 +150,17 @@ def _delete_dialog(app, comp):
     return dlg
 
 
-def _row(app, comp):
+def _row(app, comp, refresh):
     store = app.store
     low = comp.is_low_stock
     tint = ft.Colors.with_opacity(0.10, ft.Colors.RED) if low else None
 
     def adjust(delta):
         def handler(e):
-            store.adjust_quantity(comp.id, delta)
-            app.render()
+            def change():
+                store.adjust_quantity(comp.id, delta)
+                refresh()
+            _ui.attempt(app.page, change)
         return handler
 
     subtitle_bits = [comp.category]
@@ -219,12 +222,25 @@ def _row(app, comp):
     )
 
 
+def _no_matches():
+    return ft.Container(
+        padding=40,
+        content=ft.Column(
+            [ft.Icon(ft.Icons.INVENTORY_2_OUTLINED, size=48,
+                     color=ft.Colors.ON_SURFACE_VARIANT),
+             ft.Text("No components match your filters.",
+                     color=ft.Colors.ON_SURFACE_VARIANT)],
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8,
+        ),
+        alignment=ft.alignment.center,
+    )
+
+
 def build(app):
     store = app.store
     page = app.page
     st = _state(app)
 
-    components = store.list_components()
     categories = ["All"] + store.component_categories()
     if st["category"] not in categories:
         st["category"] = "All"
@@ -232,15 +248,15 @@ def build(app):
     # --- filter controls -------------------------------------------------
     def on_query(e):
         st["query"] = e.control.value or ""
-        app.render()
+        _ui.attempt(page, refresh)
 
     def on_category(e):
         st["category"] = e.control.value or "All"
-        app.render()
+        _ui.attempt(page, refresh)
 
     def on_low(e):
         st["low_only"] = bool(e.control.value)
-        app.render()
+        _ui.attempt(page, refresh)
 
     def add_new(e):
         _ui.open_dialog(page, _component_dialog(app, None))
@@ -264,30 +280,22 @@ def build(app):
     )
 
     # --- filtered rows ---------------------------------------------------
-    visible = [c for c in components
-               if _matches(c, st["query"], st["category"], st["low_only"])]
-    visible.sort(key=lambda c: (c.category.lower(), c.value.lower()))
+    count_note = ft.Text(size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+    rows = ft.Column(spacing=2, scroll=ft.ScrollMode.AUTO, expand=True)
 
-    if not visible:
-        body = ft.Container(
-            padding=40,
-            content=ft.Column(
-                [ft.Icon(ft.Icons.INVENTORY_2_OUTLINED, size=48,
-                         color=ft.Colors.ON_SURFACE_VARIANT),
-                 ft.Text("No components match your filters.",
-                         color=ft.Colors.ON_SURFACE_VARIANT)],
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8,
-            ),
-            alignment=ft.alignment.center,
-        )
-    else:
-        body = ft.Column([_row(app, c) for c in visible],
-                         spacing=2, scroll=ft.ScrollMode.AUTO, expand=True)
+    def fill():
+        components = store.list_components()
+        visible = [c for c in components
+                   if _matches(c, st["query"], st["category"], st["low_only"])]
+        visible.sort(key=lambda c: (c.category.lower(), c.value.lower()))
+        count_note.value = "{} of {} components".format(len(visible), len(components))
+        rows.controls = [_row(app, c, refresh) for c in visible] or [_no_matches()]
 
-    count_note = ft.Text(
-        "{} of {} components".format(len(visible), len(components)),
-        size=12, color=ft.Colors.ON_SURFACE_VARIANT,
-    )
+    def refresh():
+        fill()
+        page.update()
+
+    fill()
 
     return ft.Column(
         [
@@ -296,7 +304,7 @@ def build(app):
                    vertical_alignment=ft.CrossAxisAlignment.CENTER),
             controls_row,
             ft.Divider(height=10),
-            body,
+            rows,
         ],
         spacing=12, expand=True,
     )

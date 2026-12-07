@@ -2,9 +2,8 @@
 // Copyright (c) 2026 Pedal Workshop Contributors
 // https://github.com/ArdChoille637/pedal-workshop
 //
-// Data models — mirror the macOS SwiftUI WorkshopCore models and the shared
-// port spec exactly. JSON keys are snake_case (see @SerialName). Behaviour must
-// stay identical across the Flet, macOS and Android ports.
+// Data models. They mirror the macOS WorkshopCore models. JSON keys are
+// snake_case (see @SerialName).
 
 package com.pedalworkshop.data
 
@@ -43,7 +42,7 @@ data class Project(
     val name: String = "",
     val slug: String = "",
     @SerialName("effect_type") val effectType: String? = null,
-    val status: String = "design", // design | prototype | production
+    val status: String = "design", // design | prototype | production | complete | archived
     val description: String? = null,
     val notes: String? = null,
     @SerialName("schematic_id") val schematicId: Int? = null,
@@ -93,6 +92,8 @@ data class SupplierListing(
     @SerialName("in_stock") val inStock: Boolean = false,
     val url: String? = null,
     @SerialName("last_checked") val lastChecked: String = "",
+    /** Smallest quantity sold at [price]; null in older files means 1. */
+    @SerialName("min_quantity") val minQuantity: Int? = null,
 )
 
 /** An indexed schematic file (image or PDF) from the user-picked folder. */
@@ -118,7 +119,8 @@ data class SearchResult(
     val supplierName: String,
     val sku: String,
     val title: String,
-    val price: Double,
+    /** Null when the supplier gives no price. */
+    val price: Double?,
     val currency: String,
     val inStock: Boolean,
     val url: String? = null,

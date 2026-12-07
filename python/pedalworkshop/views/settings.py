@@ -30,8 +30,17 @@ def build(app):
         size=12, color=ft.Colors.ON_SURFACE_VARIANT,
     )
 
+    def update_key(key):
+        try:
+            store.set_mouser_key(key)
+            return True
+        except Exception:  # keyring backends raise many different types
+            _ui.snack(page, "Could not update the saved Mouser key.")
+            return False
+
     def save_key(e):
-        store.set_mouser_key(key_field.value or "")
+        if not update_key(key_field.value or ""):
+            return
         # Reflect any normalisation and refresh the backend note.
         key_field.value = store.get_mouser_key() or ""
         backend_note.value = "Stored in: {}".format(store.key_storage_backend())
@@ -39,7 +48,8 @@ def build(app):
         page.update()
 
     def clear_key(e):
-        store.set_mouser_key("")
+        if not update_key(""):
+            return
         key_field.value = ""
         _ui.snack(page, "Mouser API key cleared.")
         page.update()
@@ -59,7 +69,7 @@ def build(app):
                     ft.TextButton(
                         "Get a key",
                         icon=ft.Icons.OPEN_IN_NEW,
-                        on_click=lambda e: page.launch_url("https://www.mouser.com/api-hub/"),
+                        on_click=lambda e: _ui.open_url(page, "https://www.mouser.com/api-hub/"),
                     ),
                 ], spacing=8),
                 backend_note,
@@ -84,12 +94,16 @@ def build(app):
     def on_folder_picked(path):
         if not path:
             return
-        store.set_setting("schematics_folder", path)
-        found = store.index_schematics_folder(path)
-        folder_text.value = path
-        indexed_count.value = "{} schematic file(s) indexed.".format(len(found))
-        _ui.snack(page, "Indexed {} file(s).".format(len(found)))
-        page.update()
+
+        def index():
+            store.set_setting("schematics_folder", path)
+            found = store.index_schematics_folder(path)
+            folder_text.value = path
+            indexed_count.value = "{} schematic file(s) indexed.".format(len(found))
+            _ui.snack(page, "Indexed {} file(s).".format(len(found)))
+            page.update()
+
+        _ui.attempt(page, index)
 
     def choose_folder(e):
         _ui.pick_directory(page, on_folder_picked, "Choose schematics folder")

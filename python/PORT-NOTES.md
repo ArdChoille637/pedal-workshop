@@ -1,8 +1,7 @@
 # Pedal Workshop — Flet (Python) port notes
 
 A desktop port of the native macOS Pedal Workshop app, built with
-[Flet](https://flet.dev). Full feature parity with the shared spec
-(`../android/SPEC.md`): Dashboard, Inventory, Projects + BOMs, the Build
+[Flet](https://flet.dev). It has the Dashboard, Inventory, Projects + BOMs, the Build
 Analyzer, Suppliers, Price Lookup (Mouser), Schematics browser, and Settings.
 No AI/LLM anywhere; reads only local/bundled data plus the Mouser REST API.
 
@@ -39,6 +38,7 @@ installed version:
 | Dropdown change event | `on_change=` | `on_select=` |
 | Image fit | `ft.ImageFit.*` | `ft.BoxFit.*` |
 | Layout helpers | `ft.border.all(...)`, `ft.padding.symmetric(...)`, `ft.alignment.center` | classmethods `ft.Border.all(...)`, `ft.Padding.symmetric(...)`, `ft.Alignment(x, y)` |
+| Open a link | `page.launch_url(url)` | **async** `await ft.UrlLauncher().launch_url(url)`, wrapped by `_ui.open_url` |
 | Launch | `ft.app(target=main)` | `ft.run(main)` (`ft.app` still works, deprecated) |
 
 Two of these are handled centrally so the view code stays readable and the
@@ -75,8 +75,9 @@ output is a one-line `DeprecationWarning`.
 
 ## Secure key storage
 
-The Mouser API key is stored via the OS keyring when the `keyring` package is
-importable, otherwise it falls back to `settings.json` (plaintext). Settings
+The Mouser API key is stored via the OS keyring when the `keyring` package has a
+working backend, otherwise in `settings.json` (plaintext, readable only by your
+own account). If the keyring refuses a change, Settings says so. Settings
 shows which backend is active (`Store.key_storage_backend()`). `keyring` is an
 optional dependency; if it is not installed the app still works via the fallback.
 
@@ -85,7 +86,8 @@ optional dependency; if it is not installed the app still works via the fallback
 - **Parse**: `ast.parse` over every `.py` — OK.
 - **Import**: `pedalworkshop.app`, all seven view modules, `_ui`, and `main` —
   OK; each view exposes `build(app)`.
-- **Unit tests**: `pytest -q` → **15 passed** (all `build_analyzer` tests).
+- **Unit tests**: `pytest -q` (analyzer, storage with temporary folders, Mouser
+  answers with a stubbed `requests`, views without a window).
 - **View construction**: every `build(app)` and every dialog constructor
   (add/edit/delete component, new/delete project, add/edit/delete BOM item,
   schematic image + PDF detail) built against a real seeded `Store` through the
@@ -103,7 +105,7 @@ optional dependency; if it is not installed the app still works via the fallback
   881-file folder takes ~0.1s. The category filter rebuilds the tile list from
   the filtered set; the GridView still only renders visible cells.
 - **PDF preview** shows a document icon + an "Open PDF" button
-  (`page.launch_url("file://…")`) rather than rendering page 1 inline. The spec
+  (the system viewer) rather than rendering page 1 inline. The spec
   allows either ("render page 1 or offer 'open'"); inline PDF rasterisation
   would need an extra dependency (e.g. pdf2image/poppler), intentionally avoided
   to keep the app dependency-light. Image schematics render inline.

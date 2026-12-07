@@ -1,150 +1,53 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Pedal Workshop Contributors
 //
-// BuildAnalyzer — reimplements the macOS WorkshopCore BuildAnalyzer and the
-// shared PORT-SPEC algorithm EXACTLY so tier classification is identical across
-// the Flet, macOS and Android ports. Runs entirely in-memory; no network.
+// BuildAnalyzer: sorts projects into readiness tiers. Port of
+// BuildAnalyzer.analyze in the macOS app's WorkshopCore. In-memory only.
 
 package com.pedalworkshop.domain
 
 import com.pedalworkshop.data.BOMItem
 import com.pedalworkshop.data.Component
 import com.pedalworkshop.data.Project
-import com.pedalworkshop.data.SearchResult
 
 object BuildAnalyzer {
 
-    // Precompiled regexes (order matches the spec).
-    private val OHM_RE = Regex("""\s*ohms?\b""")
-    private val EURO_SHORTHAND_RE = Regex("""^(\d+)([kmunpf])(\d+)$""")
-    private val TRAILING_R_AFTER_MULT_RE = Regex("""([kmunpfhva])r$""")
-    private val BARE_R_RE = Regex("""^(\d+(?:\.\d+)?)r$""")
+    /** Built or dropped projects are not waiting for parts. */
+    private val finishedStatuses = setOf("complete", "archived")
+
+    /** Optional rows and the enclosure never hold up a build. */
+    private fun isRequired(item: BOMItem): Boolean =
+        item.isOptional == 0 && item.category.trim().lowercase() != "enclosure"
 
     /**
-     * Canonicalises a value/category string so superficially different forms
-     * (e.g. "10K Ohm" and "10k") produce the same StockKey.
-     *
-     * Steps (EXACT, in order):
-     *  1. trim whitespace; lowercase.
-     *  2. replace unicode ohm signs (U+2126, U+03C9, U+03A9) with "ohm".
-     *  3. remove `\s*ohms?\b` → "".
-     *  4. European shorthand `^(\d+)([kmunpf])(\d+)$` → `$1.$3$2` (4k7 → 4.7k).
-     *  5. `([kmunpfhva])r$` → `$1` (strip stray trailing r after a multiplier).
-     *  6. `^(\d+(?:\.\d+)?)r$` → `$1` (bare "470r" → "470").
-     */
-    fun normalizeValue(raw: String): String {
-        // 1. trim + lowercase.  2. Unicode ohm signs → the word "ohm".
-        s = s.replace('Ω', 'o') // (unused placeholder removed below)
-        s = raw.trim().lowercase()
-            .replace("Ω", "ohm") // Ω OHM SIGN
-            .replace("ω", "ohm") // ω greek small omega
-            .replace("Ω", "ohm") // Ω greek capital omega
-
-        // 3. remove " ohm"/" ohms" with optional preceding whitespace.
-        s = OHM_RE.replace(s, "")
-
-        // 4. European embedded-multiplier shorthand ("4k7" → "4.7k").
-        s = EURO_SHORTHAND_RE.replace(s) { m ->
-            "${m.groupValues[1]}.${m.groupValues[3]}${m.groupValues[2]}"
-        }
-
-        // 5. strip a stray trailing "r" after a multiplier ("4.7kr" → "4.7k").
-        s = TRAILING_R_AFTER_MULT_RE.replace(s) { m -> m.groupValues[1] }
-
-        // 6. bare trailing "r" on a plain number ("470r" → "470").
-        s = BARE_R_RE.replace(s) { m -> m.groupValues[1] }
-
-        return s
-    }
-
-    /**
-     * Classify all projects into readiness tiers.
-     *
-     * @param listings Optional Mouser results keyed by normalized value; when
-     *   supplied, missing parts are annotated with their cheapest in-stock
-     *   source and each project gets an estimated restock cost.
+     * Sorts projects into tiers. Each project is judged alone against the whole
+     * inventory. Finished projects, and projects with no required parts listed,
+     * are in no tier.
      */
     fun analyze(
         projects: List<Project>,
         bomItems: List<BOMItem>,
         components: List<Component>,
-        listings: Map<String, List<SearchResult>>? = null,
     ): BuildTiers {
-        // Build on-hand stock lookup keyed on normalized (category, value).
-        val stock = HashMap<StockKey, Int>()
-        for (c in components) {
-            val key = StockKey(normalizeValue(c.category), normalizeValue(c.value))
-            stock[key] = (stock[key] ?: 0) + c.quantity
-        }
+        val stock = StockIndex(components)
+        val bomByProject = bomItems.groupBy { it.projectId }
 
-        val ready = ArrayList<ProjectBuildStatus>()
-        val arna13 = ArrayList<ProjectBuildStatus>()
-        val arna4p = ArrayList<ProjectBuildStatus>()
+        val statuses = projects.filter { it.status !in finishedStatuses }.mapNotNull { project ->
+            val bom = bomByProject[project.id].orEmpty()
+            val required = bom.filter(::isRequired)
+            if (required.isEmpty()) return@mapNotNull null
 
-        for (project in projects) {
-            val bom = bomItems.filter { it.projectId == project.id }
-            if (bom.isEmpty()) continue // unclassifiable — skip
-
-            // Optional rows AND the enclosure never count toward the ARNA total.
-            val required = bom.filter {
-                it.isOptional == 0 &&
-                    it.category.trim().lowercase() != "enclosure"
-            }
-
-            // Aggregate demand per normalized key; keep first row as representative
-            // so duplicate BOM lines can't each claim the full on-hand quantity.
-            val demand = LinkedHashMap<StockKey, Int>()
-            val representative = HashMap<StockKey, BOMItem>()
-            for (item in required) {
-                val key = StockKey(normalizeValue(item.category), normalizeValue(item.value))
-                demand[key] = (demand[key] ?: 0) + item.quantity
-                if (!representative.containsKey(key)) representative[key] = item
-            }
-
-            val missing = ArrayList<MissingPart>()
-
-            // Stable iteration order (sort by category then value).
-            val orderedKeys = demand.keys.sortedWith(
-                compareBy({ it.category }, { it.value })
-            )
-            for (key in orderedKeys) {
-                val needed = demand[key] ?: continue
-                val item = representative[key] ?: continue
-                val onHand = stock[key] ?: 0
-                val shortfall = maxOf(0, needed - onHand)
-                if (shortfall <= 0) continue
-
-                // Cheapest in-stock listing for this part, if listings supplied.
-                val cheapest: CheapestSource? = listings?.let { dict ->
-                    val normVal = normalizeValue(item.value)
-                    val candidates = (dict[normVal] ?: emptyList()).filter { it.inStock }
-                    candidates.minByOrNull { it.price }?.let { best ->
-                        CheapestSource(best.supplierName, best.price, true)
-                    }
-                }
-
-                missing.add(
-                    MissingPart(
-                        bomItemId = item.id,
-                        reference = item.reference,
-                        category = item.category,
-                        value = item.value,
-                        shortfall = shortfall,
-                        cheapestSource = cheapest,
-                    )
+            val missing = stock.needs(required).filter { it.shortfall > 0 }.map { need ->
+                val first = need.items.first()
+                MissingPart(
+                    bomItemId = first.id,
+                    reference = first.reference,
+                    category = need.linked?.category ?: first.category,
+                    value = need.linked?.displayValue ?: first.value,
+                    shortfall = need.shortfall,
                 )
             }
-
-            val estimatedCost: Double? = if (listings == null) {
-                null
-            } else {
-                val total = missing.sumOf { part ->
-                    (part.cheapestSource?.price ?: 0.0) * part.shortfall
-                }
-                if (total > 0) total else null
-            }
-
-            val status = ProjectBuildStatus(
+            ProjectBuildStatus(
                 projectId = project.id,
                 projectName = project.name,
                 effectType = project.effectType,
@@ -152,17 +55,14 @@ object BuildAnalyzer {
                 bomCount = bom.size,
                 missingCount = missing.size,
                 missingParts = missing,
-                estimatedCost = estimatedCost,
             )
-
-            when (missing.size) {
-                0 -> ready.add(status)
-                in 1..3 -> arna13.add(status)
-                else -> arna4p.add(status)
-            }
         }
-
-        return BuildTiers(ready = ready, arna13 = arna13, arna4Plus = arna4p)
+        val byTier = statuses.groupBy { it.tier }
+        return BuildTiers(
+            ready = byTier[BuildTier.READY].orEmpty(),
+            arna13 = byTier[BuildTier.ARNA_13].orEmpty(),
+            arna4Plus = byTier[BuildTier.ARNA_4_PLUS].orEmpty(),
+        )
     }
 
     /** Derive the flat dashboard summary from already-computed tiers. */
@@ -171,7 +71,7 @@ object BuildAnalyzer {
         projects: List<Project>,
         tiers: BuildTiers,
     ): DashboardSummary {
-        val total = components.sumOf { it.quantity }
+        val total = components.sumOf { countable(it.quantity) }
         val lowStock = components.count { it.isLowStock }
         val activeStatuses = setOf("prototype", "production")
         val active = projects.count { it.status in activeStatuses }
@@ -185,5 +85,80 @@ object BuildAnalyzer {
             arna13 = tiers.arna13.size,
             arna4Plus = tiers.arna4Plus.size,
         )
+    }
+}
+
+/**
+ * Data files can be edited by hand. Limiting each quantity keeps negative
+ * numbers from cancelling real ones, and Long keeps sums from overflowing.
+ */
+private fun countable(quantity: Int): Long = quantity.coerceIn(0, 1_000_000_000).toLong()
+
+/** Where a parts-list row takes its parts from. */
+private sealed interface StockSource {
+    /** One inventory part: the row is linked to it, or it is the only match. */
+    data class Part(val id: Int) : StockSource
+
+    /** Every inventory part with this key (possibly none). */
+    data class Matching(val key: PartKey) : StockSource
+}
+
+/** The combined demand of all rows that share one source. */
+private class Need(
+    val items: List<BOMItem>,
+    /** Set when a row is linked, because the linked part is what gets bought. */
+    val linked: Component?,
+    val shortfall: Long,
+)
+
+/** The inventory, with each part's key worked out once. */
+private class StockIndex(components: List<Component>) {
+    private val parts = components.distinctBy { it.id }
+    private val byId = parts.associateBy { it.id }
+    private val keyById = parts.associate { it.id to it.partKey }
+    private val idsByKey = parts.map { it.id }.groupBy { keyById.getValue(it) }
+
+    private fun source(item: BOMItem): StockSource {
+        val link = item.componentId
+        if (link != null && link in byId) return StockSource.Part(link)
+        val key = partKey(item.category, item.value)
+        val onlyMatch = idsByKey[key]?.singleOrNull()
+        return if (onlyMatch != null) StockSource.Part(onlyMatch) else StockSource.Matching(key)
+    }
+
+    /**
+     * Rows for one exact part take from that part first. Rows that accept any
+     * matching part share what is left. Sorted, so lists don't shuffle.
+     */
+    fun needs(items: List<BOMItem>): List<Need> {
+        val groups = items.groupBy(::source)
+        val demand = groups.mapValues { (_, rows) -> rows.sumOf { countable(it.quantity) } }
+
+        fun key(source: StockSource): PartKey = when (source) {
+            is StockSource.Part -> keyById.getValue(source.id)
+            is StockSource.Matching -> source.key
+        }
+        val order = compareBy<StockSource>(
+            { key(it).category },
+            { key(it).value },
+            { (it as? StockSource.Part)?.id ?: -1 },
+        )
+
+        return groups.keys.sortedWith(order).map { source ->
+            val rows = groups.getValue(source)
+            var linked: Component? = null
+            val available = when (source) {
+                is StockSource.Part -> {
+                    val part = byId.getValue(source.id)
+                    if (rows.any { it.componentId == source.id }) linked = part
+                    countable(part.quantity)
+                }
+                is StockSource.Matching -> idsByKey[source.key].orEmpty().sumOf { id ->
+                    val claimed = demand[StockSource.Part(id)] ?: 0L
+                    (countable(byId.getValue(id).quantity) - claimed).coerceAtLeast(0L)
+                }
+            }
+            Need(rows, linked, (demand.getValue(source) - available).coerceAtLeast(0L))
+        }
     }
 }

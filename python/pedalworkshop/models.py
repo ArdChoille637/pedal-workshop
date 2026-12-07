@@ -126,7 +126,7 @@ class BOMItem:
             project_id=int(d["project_id"]),
             category=d.get("category", ""),
             value=d.get("value", ""),
-            quantity=int(d.get("quantity", 1) or 1),
+            quantity=int(1 if d.get("quantity") is None else d["quantity"]),
             component_id=d.get("component_id"),
             reference=d.get("reference"),
             notes=d.get("notes"),
@@ -186,6 +186,8 @@ class SupplierListing:
     component_id: Optional[int] = None
     url: Optional[str] = None
     last_checked: str = ""
+    # Smallest quantity sold at `price`; None in older files means 1.
+    min_quantity: Optional[int] = None
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "SupplierListing":
@@ -200,6 +202,7 @@ class SupplierListing:
             component_id=d.get("component_id"),
             url=d.get("url"),
             last_checked=d.get("last_checked", ""),
+            min_quantity=d.get("min_quantity"),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -249,7 +252,7 @@ class SearchResult:
     supplier_name: str
     sku: str
     title: str
-    price: float
+    price: Optional[float]  # None when the supplier gives no price
     currency: str = "USD"
     in_stock: bool = False
     url: Optional[str] = None

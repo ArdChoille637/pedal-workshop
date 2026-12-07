@@ -8,11 +8,13 @@ stores are reference-only. That caveat is shown in the caption.
 
 import flet as ft
 
+from . import _ui
 
-def _api_badge(api_type):
-    live = (api_type or "").strip().lower() == "mouser"
+
+def _api_badge(supplier):
+    live = supplier.slug == "mouser"
     color = ft.Colors.GREEN if live else ft.Colors.ON_SURFACE_VARIANT
-    label = "live search" if live else (api_type or "manual")
+    label = "live search" if live else "reference"
     return ft.Container(
         padding=ft.padding.symmetric(horizontal=8, vertical=2),
         border_radius=10,
@@ -34,13 +36,13 @@ def build(app):
             subtitle_bits.append(website)
         subtitle = "  •  ".join(subtitle_bits) if subtitle_bits else "no website on file"
 
-        trailing_controls = [_api_badge(s.api_type)]
+        trailing_controls = [_api_badge(s)]
         if website:
             trailing_controls.append(
                 ft.IconButton(
                     icon=ft.Icons.OPEN_IN_NEW,
                     tooltip="Open website",
-                    on_click=(lambda e, url=website: page.launch_url(url)),
+                    on_click=(lambda e, url=website: _ui.open_url(page, url)),
                 )
             )
 
