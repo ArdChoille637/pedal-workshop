@@ -21,6 +21,7 @@ sync:
 	python3 pipeline/manifest.py sync
 
 # Regenerate the local (gitignored) schematic index from your own library.
+# Usage: make index SCHEMATICS_DIR=/path/to/library
 index:
 	python3 pipeline/tools/generate_native_index.py
 

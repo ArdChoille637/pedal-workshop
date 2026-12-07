@@ -36,7 +36,7 @@ scheme `PedalWorkshop-macOS`).
   async store methods; never reach past the store into `LocalDataStore`.
 - The schematic index seed (`schematics.json`) ships **empty** in git (it would
   otherwise leak home paths + copyrighted schematic names). Regenerate locally
-  with `pipeline/tools/generate_native_index.py`. The app is a read-only
+  with `pipeline/tools/generate_native_index.py <library-folder>`. The app is a read-only
   image/PDF browser over that index — no OCR, no BOM extraction, no
   schematic→project derivation (all that lives in the pipeline).
 

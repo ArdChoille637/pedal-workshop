@@ -13,11 +13,11 @@ At runtime the app reads from Application Support, not from this bundle.
 | `schematics.json` | schematic index | **ships empty `[]`** |
 
 `schematics.json` ships **empty** on purpose: a real index would embed absolute
-home paths and copyrighted schematic filenames. Populate it locally against
-**your own** schematic library:
+home paths and copyrighted schematic filenames. Leave it empty. Index **your own**
+schematic library into Application Support instead:
 
 ```sh
-python3 pipeline/tools/generate_native_index.py   # → schematics.json (the index)
+python3 pipeline/tools/generate_native_index.py /path/to/library   # → your index
 python3 pipeline/tools/package_schematics.py       # → Schematics/ (the files)
 ```
 

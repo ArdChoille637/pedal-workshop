@@ -3,30 +3,30 @@
 """
 Generate the NATIVE app's schematic index (schematics.json).
 
-Scans the schematics repo (this repo's parent directory), classifies each file
-(effect_type via CATEGORY_MAP + filename tags), and writes the index with
-ABSOLUTE file paths to:
-  1. native/Sources/WorkshopCore/Resources/schematics.json  (bundle seed)
-  2. ~/Library/Application Support/PedalWorkshop/schematics.json  (live copy)
+Scans YOUR schematic library folder (one subfolder per category), classifies
+each file (effect_type via CATEGORY_MAP + filename tags), and writes the index
+with ABSOLUTE file paths to:
 
-This replaces scripts/index_schematics.py for the native app (that script
-writes to the deprecated web-stack SQLite DB, not the JSON the app reads).
+    ~/Library/Application Support/PedalWorkshop/schematics.json
+
+It deliberately never writes the bundle seed in the repo: that file is tracked
+by git and must stay `[]`, or home paths and third-party schematic names would
+be published.
 
 Deterministic: sorted by (category, filename); ids are stable for a given
 tree state. Run again after adding/renaming schematic files. Usage:
-  python3 scripts/generate_native_index.py [--dry-run]
+  python3 pipeline/tools/generate_native_index.py <library-folder> [--dry-run]
+The folder may also come from the SCHEMATICS_DIR environment variable.
 """
 import json
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
 
-WORKSHOP = Path(__file__).resolve().parent.parent
-ROOT = WORKSHOP.parent  # the schematics repo
-BUNDLE_JSON = WORKSHOP / "native/Sources/WorkshopCore/Resources/schematics.json"
 APPSUPPORT_JSON = Path.home() / "Library/Application Support/PedalWorkshop/schematics.json"
 
-SKIP_DIRS = {"workshop", "picocalc-bench"}
+SKIP_DIRS = {"workshop", "picocalc-bench", "kicad-projects"}
 VALID_EXT = {".gif", ".pdf", ".png", ".jpg", ".jpeg"}
 
 CATEGORY_MAP = {
@@ -57,14 +57,15 @@ CATEGORY_MAP = {
 }
 
 
-def build_index() -> list[dict]:
+def build_index(root: Path) -> list[dict]:
     entries = []
-    for cat_dir in sorted(ROOT.iterdir()):
+    for cat_dir in sorted(root.iterdir()):
         if not cat_dir.is_dir() or cat_dir.name in SKIP_DIRS or cat_dir.name.startswith("."):
             continue
         effect_type = CATEGORY_MAP.get(cat_dir.name)
         for f in sorted(cat_dir.iterdir()):
-            if not f.is_file() or f.suffix.lower() not in VALID_EXT:
+            # "._x.gif" files are macOS metadata on external drives, not images.
+            if f.name.startswith(".") or not f.is_file() or f.suffix.lower() not in VALID_EXT:
                 continue
             stat = f.stat()
             if stat.st_size <= 512:  # scrape-junk guard (Mod_Security stubs are 226 B)
@@ -90,18 +91,25 @@ def build_index() -> list[dict]:
 
 def main() -> None:
     dry = "--dry-run" in sys.argv
-    entries = build_index()
+    args = [a for a in sys.argv[1:] if a != "--dry-run"]
+    source = args[0] if args else os.environ.get("SCHEMATICS_DIR", "")
+    if not source:
+        sys.exit("usage: generate_native_index.py <library-folder> [--dry-run]")
+    root = Path(source).expanduser().resolve()
+    if not root.is_dir():
+        sys.exit(f"error: not a folder (is the drive plugged in?): {root}")
+
+    entries = build_index(root)
     typed = sum(1 for e in entries if e["effect_type"])
     print(f"indexed {len(entries)} schematics ({typed} with effect_type, "
           f"{len({e['category_folder'] for e in entries})} categories)")
     if dry:
         return
-    payload = json.dumps(entries, indent=1, ensure_ascii=False)
-    BUNDLE_JSON.write_text(payload)
-    print(f"wrote {BUNDLE_JSON}")
-    if APPSUPPORT_JSON.parent.is_dir():
-        APPSUPPORT_JSON.write_text(payload)
-        print(f"wrote {APPSUPPORT_JSON}")
+    if not entries:
+        sys.exit("error: nothing found; keeping the existing index")
+    APPSUPPORT_JSON.parent.mkdir(parents=True, exist_ok=True)
+    APPSUPPORT_JSON.write_text(json.dumps(entries, indent=1, ensure_ascii=False))
+    print(f"wrote {APPSUPPORT_JSON}")
 
 
 if __name__ == "__main__":

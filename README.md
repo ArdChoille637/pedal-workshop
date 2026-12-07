@@ -62,7 +62,7 @@ The repo ships an **empty** schematic library — Pedal Workshop does not
 redistribute anyone's schematics. To load your own:
 
 ```sh
-python3 pipeline/tools/generate_native_index.py   # build the index (schematics.json)
+python3 pipeline/tools/generate_native_index.py /path/to/library   # build the index
 python3 pipeline/tools/package_schematics.py       # copy the files into the app bundle
 cd native && ./launch.sh                            # rebuild
 ```
