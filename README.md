@@ -11,6 +11,8 @@ reads and writes plain JSON on your Mac.
 data model, Build Analyzer rules, and Mouser search. The **Android (Kotlin)**
 port in [`android/`](android/) has only the data model and Build Analyzer so
 far; it has no UI yet, so there is no app to open.
+A **Picoware (MicroPython)** version for the ClockworkPi PicoCalc is in
+[`picoware/`](picoware/): stock, builds and shopping lists, synced with the Mac app.
 
 > **Scope:** Pedal Workshop is a self-contained desktop app. It contains **no
 > AI/LLM features** — it only reads static JSON. The separate, optional
@@ -79,6 +81,7 @@ self-contained.
 ```
 native/      the macOS app (SwiftUI) + WorkshopCore Swift package
 python/      Flet (Python) desktop port — see python/PORT-NOTES.md
+picoware/    PicoCalc (MicroPython) app and its Mac sync tool
 android/     Android (Kotlin) port: data model + Build Analyzer only, no UI yet
 pipeline/    optional offline schematic→KiCad batch tooling (see pipeline/README.md)
 seeds/       generic default inventory / suppliers / sample project

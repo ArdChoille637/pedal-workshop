@@ -18,6 +18,9 @@ features into the app. The app never imports or invokes a `pipeline/` module.
   - `Sources/WorkshopCore/` — models, services (`WorkshopStore`, `BuildAnalyzer`,
     `SupplierSearch`), persistence (`LocalDataStore`), and bundled JSON seeds.
 - `pipeline/` — offline schematic→KiCad tooling (see `pipeline/README.md`).
+- `picoware/` — PicoCalc (MicroPython) app + `tools/picocalc.py`, its install and two-way
+  sync tool. Matching rules must stay equal to `WorkshopCore`; run `tools/make_sample.py`
+  after changing `seeds/`.
 - `seeds/` — generic default data mirrored into the app's bundle Resources.
 
 ## Build
