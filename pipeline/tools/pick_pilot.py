@@ -64,7 +64,8 @@ editor) and add one row per part, columns:  ref,type,value
 Tips: one schematic at a time is fine (blank sheets are skipped). Order does not matter.
 Do the three that have a <slug>.nets.csv last, if you have the energy: add one row per net,
 columns  net,pins   with pins as space-separated REF.PIN, e.g.
-  input,C1.1 R1.1 Q1.B        (pin = the leg: B/C/E for a transistor, 1/2 for a resistor...)
+  input,C1.1 R1.1 Q1.B        (pin = the leg: B/C/E for a transistor, 1/2 for a resistor,
+                               1 = CCW end, 2 = wiper, 3 = CW end for a pot)
 These three are the only ones whose connectivity is complete enough to be scored; skip the
 nets files entirely if you only want the parts score.
 

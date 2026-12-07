@@ -5,7 +5,6 @@ Uses curl (system SSL) to avoid Python cert issues. 10 parallel workers, polite 
 """
 
 import os
-import re
 import subprocess
 import time
 import urllib.parse
@@ -18,7 +17,7 @@ INDEX_URL = BASE_URL + "index.php?dir=Schematics/"
 DEST_ROOT = Path.home() / "schematics"
 
 CURL_OPTS = [
-    "-s", "-L",
+    "-s", "-L", "--fail",
     "--max-time", "20",
     "--retry", "3",
     "--retry-delay", "2",
@@ -66,6 +65,15 @@ def curl_download(url, dest_path):
     )
     return result.returncode == 0
 
+def looks_valid(path):
+    """True for a real image or PDF. The extension is not checked, since old
+    sites mislabel files; this only keeps out error pages and empty files."""
+    if not path.is_file():
+        return False
+    with open(path, "rb") as f:
+        head = f.read(1024)
+    return head.startswith((b"GIF8", b"\x89PNG", b"\xff\xd8")) or b"%PDF" in head
+
 # ── Core logic ────────────────────────────────────────────────────────────────
 
 def list_categories():
@@ -80,6 +88,11 @@ def list_files_in_category(cat_name):
     p = FolderParser()
     p.feed(html)
     return p.files
+
+def local_name(cat_name):
+    """Folder name for a category, or None when it would leave DEST_ROOT."""
+    name = cat_name.strip("/")
+    return None if name in ("", ".", "..") or "/" in name or "\0" in name else name
 
 def find_local_dir(cat_name):
     """Match EA category name to an existing local folder, or create it."""
@@ -100,24 +113,24 @@ def find_local_dir(cat_name):
 
 def download_file(rel_path, dest_path):
     """Download one file. Returns (dest_path, status)."""
-    if dest_path.exists() and dest_path.stat().st_size > 1000:
+    if looks_valid(dest_path):
         return dest_path, "skip"
 
     url = BASE_URL + urllib.parse.quote(rel_path, safe="/")
     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
+    part = dest_path.with_name(dest_path.name + ".part")
     try:
-        ok = curl_download(url, dest_path)
-        if not ok:
+        if not curl_download(url, part):
             return dest_path, "err:curl"
-        if dest_path.stat().st_size < 500:
-            content = dest_path.read_bytes()
-            if b"<html" in content[:100].lower():
-                dest_path.unlink(missing_ok=True)
-                return dest_path, "err:html_response"
+        if not looks_valid(part):
+            return dest_path, "err:not_an_image"
+        os.replace(part, dest_path)
         return dest_path, "ok"
     except Exception as e:
         return dest_path, f"err:{e}"
+    finally:
+        part.unlink(missing_ok=True)
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
@@ -129,6 +142,10 @@ def main():
     tasks = []  # (rel_path, dest_path)
 
     for cat in categories:
+        folder = local_name(cat)
+        if folder is None:
+            print(f"  SKIP unsafe folder name: {cat!r}")
+            continue
         print(f"  Scanning: {cat}")
         try:
             files = list_files_in_category(cat)
@@ -136,7 +153,7 @@ def main():
             print(f"    ERROR listing: {e}")
             continue
 
-        local_dir = find_local_dir(cat)
+        local_dir = find_local_dir(folder)
         for rel in files:
             fname = os.path.basename(urllib.parse.unquote(rel))
             dest  = local_dir / fname
@@ -145,7 +162,7 @@ def main():
         time.sleep(0.2)
 
     print(f"\nTotal files to process: {len(tasks)}")
-    already_done = sum(1 for _, d in tasks if d.exists() and d.stat().st_size > 1000)
+    already_done = sum(1 for _, d in tasks if looks_valid(d))
     print(f"Already downloaded:     {already_done}")
     print(f"Need to fetch:          {len(tasks) - already_done}")
     print("\nDownloading (8 parallel workers)…\n")

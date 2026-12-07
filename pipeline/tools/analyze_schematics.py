@@ -4,7 +4,7 @@
 
 #!/usr/bin/env python3
 """
-Analyze all 881 schematics via OCR and extract BOM data.
+Analyze all indexed schematics via OCR and extract BOM data.
 Writes schematics_metadata.json to Application Support.
 
 For each schematic extracts:
@@ -16,6 +16,9 @@ For each schematic extracts:
   - supply voltages  (+9V, +12V, ±15V...)
   - inferred BOM list normalized to match inventory schema
 
+Files that could not be read are saved with "analyzed": false and tried again
+on the next run.
+
 Usage: python3 analyze_schematics.py [--workers N] [--force]
 """
 
@@ -23,6 +26,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -35,8 +39,6 @@ from pathlib import Path
 APP_SUPPORT     = Path.home() / "Library" / "Application Support" / "PedalWorkshop"
 SCHEMATICS_JSON = APP_SUPPORT / "schematics.json"
 OUTPUT_JSON     = APP_SUPPORT / "schematics_metadata.json"
-WORK_DIR        = Path(tempfile.gettempdir()) / "pedal_ocr"
-WORK_DIR.mkdir(exist_ok=True)
 
 # ── Component value patterns ──────────────────────────────────────────────────
 
@@ -373,7 +375,7 @@ def extract_voltages(text: str) -> list[str]:
 
 # ── Image preprocessing ───────────────────────────────────────────────────────
 
-def preprocess_image(img_path: Path, sid: int) -> Path:
+def preprocess_image(img_path: Path, work: Path) -> Path:
     """
     Enhance a schematic image for better Tesseract accuracy on poor-quality scans.
 
@@ -420,7 +422,7 @@ def preprocess_image(img_path: Path, sid: int) -> Path:
         # Unsharp mask — crisp edges matter for OCR
         img = img.filter(ImageFilter.UnsharpMask(radius=1, percent=150, threshold=2))
 
-        out_path = WORK_DIR / f"s{sid}_prep.png"
+        out_path = work / "prep.png"
         img.save(str(out_path), "PNG")
         return out_path
 
@@ -433,16 +435,17 @@ def preprocess_image(img_path: Path, sid: int) -> Path:
 _PSM_MODES = (11, 6, 3)  # sparse text, uniform block, auto — tried in order
 
 
-def run_tesseract(img_path: Path, sid: int) -> str:
+def run_tesseract(img_path: Path, work: Path) -> str | None:
     """
     Run Tesseract with multiple PSM modes and return the result with the most
     recognized words.  Uses LSTM engine (--oem 3) for best accuracy.
+    Returns None when no mode produced any output file (OCR failed).
     """
-    best_text = ""
+    best_text = None
     best_score = -1
 
     for psm in _PSM_MODES:
-        out_stem = WORK_DIR / f"s{sid}_psm{psm}"
+        out_stem = work / f"psm{psm}"
         try:
             subprocess.run(
                 [
@@ -485,49 +488,37 @@ def run_tesseract(img_path: Path, sid: int) -> str:
 def ocr_schematic(schematic: dict) -> dict:
     """OCR one schematic file and extract BOM data. Returns enriched dict."""
     path = Path(schematic["file_path"])
-    ext  = schematic["file_type"].lower()
-    sid  = schematic["id"]
-
-    img_path: Path | None = None
+    failed = _result(schematic, "", [], [], analyzed=False)
 
     try:
-        if ext == "pdf":
-            # Render at 300 DPI for crisp text on old/photocopied schematics
-            out_stem = str(WORK_DIR / f"s{sid}")
-            subprocess.run(
-                ["pdftoppm", "-r", "300", "-png", "-f", "1", "-l", "1",
-                 str(path), out_stem],
-                capture_output=True,
-                timeout=60,
-            )
-            candidate = WORK_DIR / f"s{sid}-1.png"
-            if candidate.exists():
-                img_path = candidate
-
-        elif ext in ("gif", "jpg", "jpeg", "png"):
+        # Created here, not in main(): this runs in a separate worker process.
+        with tempfile.TemporaryDirectory(prefix="pedal_ocr_") as tmp:
+            work = Path(tmp)
             img_path = path
-
-        if img_path is None or not img_path.exists():
-            return _result(schematic, "", [], [])
-
-        # Preprocess for better OCR (upscale, contrast, sharpen)
-        img_path = preprocess_image(img_path, sid)
-
-        text    = run_tesseract(img_path, sid)
-        bom     = build_bom_entries(text)
-        refs    = sorted(set(RE_REFS.findall(text)))
-        volts   = extract_voltages(text)
-
-    except subprocess.TimeoutExpired:
-        return _result(schematic, "", [], [])
-    except Exception:
-        return _result(schematic, "", [], [])
-
-    return _result(schematic, text[:1500], bom, refs, volts)
+            if schematic["file_type"].lower() == "pdf":
+                # 300 DPI for crisp text on old/photocopied schematics. -singlefile, because
+                # otherwise the page number in the name depends on the page count.
+                img_path = work / "page.png"
+                subprocess.run(
+                    ["pdftoppm", "-r", "300", "-png", "-f", "1", "-singlefile",
+                     str(path), str(work / "page")],
+                    capture_output=True,
+                    timeout=60,
+                )
+            if not img_path.exists():
+                return failed
+            text = run_tesseract(preprocess_image(img_path, work), work)
+        if text is None:
+            return failed
+        return _result(schematic, text[:1500], build_bom_entries(text),
+                       sorted(set(RE_REFS.findall(text))), extract_voltages(text))
+    except Exception as e:
+        print(f"  {path.name}: {e}", file=sys.stderr)
+        return failed
 
 
 def _result(schematic: dict, text_excerpt: str, bom: list, refs: list,
-            voltages: list | None = None) -> dict:
+            voltages: list | None = None, analyzed: bool = True) -> dict:
     return {
         "id":              schematic["id"],
         "file_name":       schematic["file_name"],
@@ -540,8 +531,14 @@ def _result(schematic: dict, text_excerpt: str, bom: list, refs: list,
         "bom_entries":     bom,
         "bom_count":       len(bom),
         "supply_voltages": voltages or [],
-        "analyzed":        True,
+        "analyzed":        analyzed,
     }
+
+
+def _key(item: dict) -> tuple[str, str]:
+    """Identifies a schematic across runs. Ids are renumbered when a file is
+    added, and the full path changes when the library moves."""
+    return item["category_folder"], item["file_name"]
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -556,16 +553,24 @@ def main():
     with open(SCHEMATICS_JSON) as f:
         schematics = json.load(f)
 
+    if not shutil.which("tesseract"):
+        sys.exit("error: tesseract is not installed (brew install tesseract)")
+    if any(s["file_type"].lower() == "pdf" for s in schematics) and not shutil.which("pdftoppm"):
+        sys.exit("error: pdftoppm is not installed (brew install poppler)")
+
     # Load existing results if resuming
-    existing: dict[int, dict] = {}
+    index = {_key(s): s for s in schematics}
+    existing: dict[tuple[str, str], dict] = {}
     if OUTPUT_JSON.exists() and not args.force:
         with open(OUTPUT_JSON) as f:
             for item in json.load(f):
-                existing[item["id"]] = item
+                current = index.get(_key(item))
+                if current and item.get("analyzed"):
+                    existing[_key(item)] = {**item, "id": current["id"], "file_path": current["file_path"]}
         print(f"Resuming — {len(existing)} already analyzed, "
               f"{len(schematics) - len(existing)} remaining")
 
-    todo  = [s for s in schematics if s["id"] not in existing]
+    todo  = [s for s in schematics if _key(s) not in existing]
     print(f"Analyzing {len(todo)} schematics with {args.workers} workers…\n")
 
     results = dict(existing)
@@ -579,7 +584,8 @@ def main():
         for future in as_completed(futures):
             try:
                 r = future.result()
-                results[r["id"]] = r
+                results[_key(r)] = r
+                errors += not r["analyzed"]
                 done += 1
                 bom_n = r["bom_count"]
                 ref_n = r.get("ref_count", 0)
@@ -608,7 +614,7 @@ def main():
     elapsed = time.time() - start
 
     # Stats
-    all_results  = list(results.values())
+    all_results  = [r for r in results.values() if r["analyzed"]]
     with_bom     = [r for r in all_results if r["bom_count"] > 0]
     with_refs    = [r for r in all_results if r.get("ref_count", 0) > 0]
     with_volts   = [r for r in all_results if r.get("supply_voltages")]
@@ -626,8 +632,9 @@ def main():
 
 def _write(results: dict, path: Path) -> None:
     out = sorted(results.values(), key=lambda x: x["id"])
-    with open(path, "w") as f:
-        json.dump(out, f, indent=2)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(out, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 if __name__ == "__main__":

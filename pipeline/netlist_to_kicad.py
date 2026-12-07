@@ -22,29 +22,34 @@ Input (one file per schematic, produced by the Claude vision-extraction stage):
   "notes": "...", "confidence": "high|medium|low", "issues": ["..."]
 }
 
-Output directory (never overwrites without --force):
+Output directory, named after the extraction FILE (circuit titles repeat).
+An existing project is skipped; with --force it is first renamed to
+<slug>.bak-<timestamp>, so hand edits in KiCad are never lost:
   <out>/<slug>/
     <slug>.kicad_pro       project
     <slug>.kicad_sch       schematic: generated box symbols on a grid, every
                            pin carries a wire stub + global net label (an
                            electrically-complete "netlist schematic" — meant
                            for editing/verification, not wall art)
-    sim/<slug>.cir         draft ngspice deck (R/C/L + known Q/opamp models;
-                           unmodelable parts listed in the header)
+    sim/<slug>.cir         draft ngspice deck (R, C, diodes and known
+                           transistor models; all other parts are listed
+                           in the header)
     extraction.json        the input, for provenance
     report.json            sanity-check results
 
 Sanity checks: pin-count consistency, duplicate refs, floating nets,
-pins referenced but not declared. Failures downgrade status, never crash.
+pins referenced but not declared, pins in two nets. Failures downgrade status, never crash.
 
 Usage: python3 netlist_to_kicad.py extraction.json -o /path/to/kicad-projects
 """
 import argparse
 import json
 import re
-import sys
 import uuid
+from datetime import datetime
 from pathlib import Path
+
+from lint_extractions import parse_value
 
 GRID_COLS = 6
 CELL_W, CELL_H = 60.96, 45.72   # mm; both exact multiples of the 1.27 grid
@@ -71,8 +76,6 @@ SPICE_MODELS = {
     "1N914":  ".model 1N914 D(IS=2.52E-9 N=1.752 RS=0.568 BV=110 IBV=1E-4 CJO=4E-12 TT=20E-9)",
     "1N34":   ".model 1N34 D(IS=2E-7 RS=7 N=1.3 CJO=1.5E-12 EG=0.67)",
 }
-UNMODELABLE = {"PT2399", "MN3007", "MN3005", "MN3101", "MN3102", "SAD1024",
-               "TDA1022", "BL3208", "V3205", "RE-101", "CD4047"}
 
 TWO_PIN = {"resistor", "capacitor", "inductor", "diode", "led", "zener",
            "battery", "fuse", "crystal", "photocell", "ldr", "lamp"}
@@ -98,9 +101,22 @@ def part_pins(p: dict) -> int:
     return DEFAULT_PINS.get(t, 2)
 
 
+def map_pins(data: dict) -> tuple[dict[str, str], list[str]]:
+    """Return (pin -> net name, conflicts). A pin listed in two nets is a misread
+    or a short; it keeps the first net, because merging could invent a short."""
+    pin_net, conflicts = {}, []
+    for i, net in enumerate(data.get("nets", []), 1):
+        name = str(net.get("name") or f"unnamed-{i}")
+        for pin in map(str, net.get("pins", [])):
+            first = pin_net.setdefault(pin, name)
+            if first != name:
+                conflicts.append(f"pin {pin} is in nets {first} and {name}")
+    return pin_net, conflicts
+
+
 def sanity_check(data: dict) -> dict:
     """Mechanical checks on the extraction. Returns a report dict."""
-    problems, warnings = [], []
+    problems, warnings = map_pins(data)[1], []
     parts = {p["ref"]: p for p in data.get("parts", [])}
     if len(parts) != len(data.get("parts", [])):
         problems.append("duplicate reference designators")
@@ -143,7 +159,8 @@ def sanity_check(data: dict) -> dict:
 # ── KiCad s-expression emitters ──────────────────────────────────────────────
 
 def esc(s: str) -> str:
-    return str(s).replace("\\", "\\\\").replace('"', '\\"')
+    # KiCad does not accept a line break inside a quoted string.
+    return " ".join(str(s).split()).replace("\\", "\\\\").replace('"', '\\"')
 
 
 def lib_symbol(name: str, npins: int, top_id: str | None = None) -> str:
@@ -193,11 +210,7 @@ def pin_positions(npins: int, cx: float, cy: float):
 
 def generate_sch(data: dict, sheet_uuid: str) -> str:
     parts = data.get("parts", [])
-    # pin -> net name map
-    pin_net = {}
-    for net in data.get("nets", []):
-        for pin in net.get("pins", []):
-            pin_net[str(pin)] = net["name"]
+    pin_net, _ = map_pins(data)
 
     # unique lib symbols by pin count
     needed = sorted({part_pins(p) for p in parts})
@@ -248,7 +261,7 @@ def generate_sch(data: dict, sheet_uuid: str) -> str:
         '  (title_block\n'
         f'    (title "{title}")\n'
         f'    (comment 1 "Generated from {src} — verify against the original before trusting")\n'
-        f'    (comment 2 "Signal path: {esc(data.get("signal_path", ""))[:120]}")\n'
+        f'    (comment 2 "Signal path: {esc(str(data.get("signal_path") or "")[:120])}")\n'
         '  )\n'
         '  (lib_symbols\n' + libs + '\n  )\n'
         + "\n".join(body) + "\n"
@@ -302,19 +315,21 @@ def generate_cir(data: dict) -> tuple[str, list[str]]:
             netmap[name] = f"n{netnum}"
         return netmap[name]
 
-    pin_net = {}
-    for net in data.get("nets", []):
-        for pin in net.get("pins", []):
-            pin_net[str(pin)] = net["name"]
-
+    pin_net, _ = map_pins(data)
     for p in data.get("parts", []):
-        t, ref, val = p.get("type", "").lower(), p["ref"], p.get("value", "")
+        t, ref, val = p.get("type", "").lower(), p["ref"], str(p.get("value") or "")
         pins = [pin_net.get(f"{ref}.{i+1}", f"nc_{ref}_{i+1}") for i in range(part_pins(p))]
         upval = val.upper().replace(" ", "")
-        if t == "resistor" and len(pins) >= 2:
-            lines.append(f"R{ref[1:] if ref[0]=='R' else ref} {n(pins[0])} {n(pins[1])} {val}")
-        elif t == "capacitor" and len(pins) >= 2:
-            lines.append(f"C{ref[1:] if ref[0]=='C' else ref} {n(pins[0])} {n(pins[1])} {val}")
+        if t in ("resistor", "capacitor") and len(pins) >= 2:
+            # Never pass the printed value on: ngspice reads 1M as 1 milliohm and 4k7 as 4k.
+            num, _ = parse_value(val, t)
+            letter = t[0].upper()
+            name = f"{letter}{ref[1:] if ref[0] == letter else ref} {n(pins[0])} {n(pins[1])}"
+            if num is not None and num > 0:
+                lines.append(f"{name} {num:.6g}")
+            else:
+                lines.append(f"* {name} {val}: value not understood")
+                unmodelable.append(f"{ref} ({val})")
         elif t in ("diode", "led", "zener") and len(pins) >= 2:
             model = next((m for m in SPICE_MODELS if m in upval), None)
             mname = model or "DGEN"
@@ -323,52 +338,57 @@ def generate_cir(data: dict) -> tuple[str, list[str]]:
         elif t in ("transistor", "jfet") and len(pins) >= 3:
             model = next((m for m in SPICE_MODELS if m in upval), None)
             if model:
-                lines.append(f"Q{ref} {n(pins[0])} {n(pins[1])} {n(pins[2])} {model} ; pin order per extraction — VERIFY C/B/E")
+                letter = "J" if " NJF(" in SPICE_MODELS[model] or " PJF(" in SPICE_MODELS[model] else "Q"
+                lines.append(f"{letter}{ref} {n(pins[0])} {n(pins[1])} {n(pins[2])} {model} ; pin order per extraction — VERIFY C/B/E")
                 models_used.add(SPICE_MODELS[model])
             else:
                 unmodelable.append(f"{ref} ({val})")
-        elif upval in UNMODELABLE or (t in ("ic", "opamp") and upval in UNMODELABLE):
-            unmodelable.append(f"{ref} ({val})")
-        elif t in ("ic", "opamp"):
-            unmodelable.append(f"{ref} ({val}) — no model in built-in set")
+        elif t not in ("jack", "battery"):      # the example sources stand in for these two
+            unmodelable.append(f"{ref} ({t} {val})")
     lines += sorted(models_used)
+    lines += [f"* net {name} = {netmap[name]}" for name in dict.fromkeys(pin_net.values()) if name in netmap]
     if unmodelable:
         lines.insert(3, "* UNMODELED PARTS: " + "; ".join(unmodelable))
     lines += [
         "* Uncomment + adapt to simulate (component deck alone is 'incomplete' to ngspice):",
-        "* Vsupply n9V 0 DC 9",
-        "* Vin nIN 0 DC 0 AC 1 SIN(0 0.1 1k)",
+        f"* Vsupply {netmap.get('9V', '<supply node>')} 0 DC 9",
+        f"* Vin {netmap.get('IN', '<input node>')} 0 DC 0 AC 1 SIN(0 0.1 1k)",
         "* .tran 10u 20m",
         "* .control",
         "* run",
         "* .endc",
     ]
     lines.append(".end")
-    return "\n".join(lines) + "\n", unmodelable
+    # One line each: a line break inside a title or value would become a live SPICE line.
+    return "\n".join(" ".join(line.split()) for line in lines) + "\n", unmodelable
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("extraction", help="extraction JSON file")
     ap.add_argument("-o", "--out", required=True, help="output root for projects")
-    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--force", action="store_true",
+                    help="regenerate; the existing project is kept as <slug>.bak-<timestamp>")
     args = ap.parse_args()
 
-    data = json.loads(Path(args.extraction).read_text())
-    slug = slugify(data.get("name", Path(args.extraction).stem))
+    data = json.loads(Path(args.extraction).read_text(encoding="utf-8"))
+    slug = slugify(Path(args.extraction).stem)
     pdir = Path(args.out) / slug
     if pdir.exists() and not args.force:
         print(f"SKIP {slug}: exists (use --force)"); return
-    pdir.mkdir(parents=True, exist_ok=True)
-    (pdir / "sim").mkdir(exist_ok=True)
+
+    # Build everything in memory first, so bad input leaves the old project in place.
+    report = sanity_check(data)
+    sch = generate_sch(data, str(uuid.uuid4()))
+    deck, unmod = generate_cir(data)
+
+    if pdir.exists():
+        pdir.rename(pdir.with_name(f"{slug}.bak-{datetime.now():%Y%m%d-%H%M%S-%f}"))
+    (pdir / "sim").mkdir(parents=True)
     write_shared_lib(Path(args.out) / "GEN.kicad_sym")
     write_sym_lib_table(pdir)
-
-    report = sanity_check(data)
-    sheet_uuid = str(uuid.uuid4())
-    (pdir / f"{slug}.kicad_sch").write_text(generate_sch(data, sheet_uuid))
+    (pdir / f"{slug}.kicad_sch").write_text(sch)
     (pdir / f"{slug}.kicad_pro").write_text(generate_pro(slug))
-    deck, unmod = generate_cir(data)
     (pdir / "sim" / f"{slug}.cir").write_text(deck)
     (pdir / "extraction.json").write_text(json.dumps(data, indent=1))
     report["unmodeled_parts"] = unmod

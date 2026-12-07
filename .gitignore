@@ -5,7 +5,7 @@
 
 # ── Swift / Xcode ─────────────────────────────────────────────────────────────
 # The .xcodeproj is generated from native/project.yml by XcodeGen — never commit it.
-native/PedalWorkshop.xcodeproj/
+native/*.xcodeproj/
 native/.build/
 native/DerivedData/
 native/.swiftpm/
@@ -42,6 +42,12 @@ pipeline/*.db-shm
 pipeline/*.db-wal
 pipeline/chrome_profile/
 pipeline/_scratch/
+# lint / scoring output lists third-party schematic titles
+/*.csv
+pipeline/**/*.csv
+# package_dataset.py exports
+/*.zip
+pipeline/**/*.zip
 
 # ── App bundle seeds that would leak home paths / copyrighted OCR ─────────────
 # These regenerate locally via pipeline/tools/generate_native_index.py +

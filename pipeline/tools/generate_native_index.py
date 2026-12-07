@@ -108,7 +108,10 @@ def main() -> None:
     if not entries:
         sys.exit("error: nothing found; keeping the existing index")
     APPSUPPORT_JSON.parent.mkdir(parents=True, exist_ok=True)
-    APPSUPPORT_JSON.write_text(json.dumps(entries, indent=1, ensure_ascii=False))
+    # Replace in one step, so the app never reads a half-written index.
+    tmp = APPSUPPORT_JSON.with_name(APPSUPPORT_JSON.name + ".tmp")
+    tmp.write_text(json.dumps(entries, indent=1, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, APPSUPPORT_JSON)
     print(f"wrote {APPSUPPORT_JSON}")
 
 

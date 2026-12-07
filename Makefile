@@ -1,11 +1,12 @@
 # Pedal Workshop — native-first task runner.
 # The app is the product (native/); the pipeline is optional offline tooling.
-.PHONY: help build run index status sync clean
+.PHONY: help build run test index status sync clean
 
 help:
 	@echo "Pedal Workshop"
 	@echo "  make build    build + install + launch the macOS app (native/launch.sh)"
 	@echo "  make run      alias for build"
+	@echo "  make test     run the WorkshopCore and pipeline tests (needs uv)"
 	@echo "  make status   pipeline progress (extractions / review / done)"
 	@echo "  make sync     reconcile the pipeline manifest with extractions on disk"
 	@echo "  make index    regenerate the local schematic index seed (your library)"
@@ -13,6 +14,11 @@ help:
 
 build run:
 	cd native && ./launch.sh
+
+test:
+	cd native && swift test
+	uv run --no-project --python '>=3.10' --with pytest --with pillow python -m pytest -q pipeline/tools/tests
+	uv run --no-project --python 3.11 --with-requirements python/requirements.txt --with pytest python -m pytest -q python/tests
 
 status:
 	python3 pipeline/manifest.py status

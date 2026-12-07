@@ -20,9 +20,10 @@ Commands:
                    schematic whose extraction JSON exists (never downgrades)
   next N            print the file paths of the next N pending schematics (for a chunk)
   review N         print the next N schematics awaiting review (state=review)
-  mark <slug> <state>   set a schematic's state (e.g. mark <slug> done after refining)
+  mark <slug|path> <state>   set a schematic's state (e.g. mark <slug> done after
+                   refining); use the path when two files share a slug
 """
-import json, sys, re
+import json, os, sys, re
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -37,6 +38,7 @@ PRIORITY = ["distortion", "fuzz", "delay", "chorus", "phaser", "flanger",
             "tremolo", "filter", "compressor", "eq", "reverb", "ring_mod",
             "pitch", "utility", "modification"]
 PEDAL_TYPES = set(PRIORITY)
+STATES = ("done", "review", "pending", "skip")
 
 
 def slug(name: str) -> str:
@@ -45,37 +47,61 @@ def slug(name: str) -> str:
 
 def load_manifest() -> dict:
     if MANIFEST.exists():
-        return json.loads(MANIFEST.read_text())
+        return json.loads(MANIFEST.read_text(encoding="utf-8"))
     return {"entries": {}}
 
 
 def save_manifest(m: dict) -> None:
-    MANIFEST.write_text(json.dumps(m, indent=1))
+    # Replace in one step: an interrupted write must not lose the review progress.
+    tmp = MANIFEST.with_name(MANIFEST.name + ".tmp")
+    tmp.write_text(json.dumps(m, indent=1), encoding="utf-8")
+    os.replace(tmp, MANIFEST)
+
+
+def unique_slug(base: str, taken: set) -> str:
+    """Extractions are stored as <slug>.json, so a new entry never shares a slug."""
+    candidate, n = base, 2
+    while candidate in taken:
+        candidate, n = f"{base}-{n}", n + 1
+    return candidate
 
 
 def build() -> None:
-    idx = json.loads(INDEX.read_text())
+    idx = json.loads(INDEX.read_text(encoding="utf-8"))
     m = load_manifest()
     e = m["entries"]
-    added = 0
+    # Entries whose file is gone, by category folder + file name. When the library
+    # moved, the same file has a new path and must keep its slug and state.
+    indexed = {s["file_path"] for s in idx}
+    gone = {(Path(k).parent.name, Path(k).name): k for k in e
+            if k not in indexed and not Path(k).exists()}
+    taken = {v["slug"] for v in e.values()}
+    added = moved = 0
     for s in idx:
         if s["effect_type"] not in PEDAL_TYPES:
             continue
         key = s["file_path"]
-        if key not in e:
-            e[key] = {"name": Path(s["file_name"]).stem, "slug": slug(Path(s["file_name"]).stem),
+        old_key = gone.pop((Path(key).parent.name, Path(key).name), None) if key not in e else None
+        if old_key:
+            e[key] = e.pop(old_key)
+            moved += 1
+        elif key not in e:
+            new_slug = unique_slug(slug(Path(s["file_name"]).stem), taken)
+            taken.add(new_slug)
+            e[key] = {"name": Path(s["file_name"]).stem, "slug": new_slug,
                       "effect_type": s["effect_type"], "file_type": s["file_type"],
                       "prio": PRIORITY.index(s["effect_type"]), "state": "pending"}
             added += 1
-        else:
-            e[key]["prio"] = PRIORITY.index(s["effect_type"])  # keep prio current
+        # Only when missing: rank_pedals.py sets its own order.
+        e[key].setdefault("prio", PRIORITY.index(s["effect_type"]))
     # Prune pending entries whose type is no longer in scope (never touch done/review).
     pruned = [k for k, v in e.items()
               if v["state"] == "pending" and v["effect_type"] not in PEDAL_TYPES]
     for k in pruned:
         del e[k]
     save_manifest(m)
-    print(f"manifest: {len(e)} pedal-subset schematics ({added} added, {len(pruned)} pruned)")
+    print(f"manifest: {len(e)} pedal-subset schematics "
+          f"({added} added, {moved} moved, {len(pruned)} pruned)")
 
 
 def extraction_slugs() -> set:
@@ -91,7 +117,7 @@ def status() -> None:
     done = c.get("done", 0)          # human-reviewed & refined
     review = c.get("review", 0)      # extracted, awaiting review
     print(f"total pedal-subset: {total}")
-    for st in ("done", "review", "pending", "skip"):
+    for st in STATES:
         print(f"  {st:8s} {c.get(st, 0)}")
     if total:
         print(f"refined (done):   {done}/{total} = {100*done/total:.1f}%")
@@ -160,15 +186,19 @@ def next_chunk(n: int) -> None:
 
 
 def mark(slug_or_path: str, state: str) -> None:
+    if state not in STATES:
+        sys.exit(f"error: unknown state '{state}' (use one of: {', '.join(STATES)})")
     m = load_manifest()
     e = m["entries"]
-    for k, v in e.items():
-        if k == slug_or_path or v["slug"] == slug_or_path:
-            v["state"] = state
-            save_manifest(m)
-            print(f"marked {v['slug']} -> {state}")
-            return
-    print(f"not found: {slug_or_path}")
+    keys = [slug_or_path] if slug_or_path in e else [k for k, v in e.items() if v["slug"] == slug_or_path]
+    if not keys:
+        sys.exit(f"error: not found: {slug_or_path}")
+    if len(keys) > 1:
+        sys.exit(f"error: {len(keys)} schematics share the slug '{slug_or_path}'; "
+                 "mark one by its path:\n  " + "\n  ".join(keys))
+    e[keys[0]]["state"] = state
+    save_manifest(m)
+    print(f"marked {e[keys[0]]['slug']} -> {state}")
 
 
 if __name__ == "__main__":
@@ -179,5 +209,7 @@ if __name__ == "__main__":
     elif cmd == "watch": watch(int(sys.argv[2]) if len(sys.argv) > 2 else 30)
     elif cmd == "next": next_chunk(int(sys.argv[2]) if len(sys.argv) > 2 else 6)
     elif cmd == "review": review_chunk(int(sys.argv[2]) if len(sys.argv) > 2 else 6)
-    elif cmd == "mark": mark(sys.argv[2], sys.argv[3])
-    else: print(__doc__)
+    elif cmd == "mark" and len(sys.argv) == 4: mark(sys.argv[2], sys.argv[3])
+    else:
+        print(__doc__, file=sys.stderr)
+        sys.exit(2)

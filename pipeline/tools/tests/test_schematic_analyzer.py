@@ -1,12 +1,12 @@
-"""Tests for scripts/analyze_schematics.py — extraction and normalization logic."""
+"""Tests for pipeline/tools/analyze_schematics.py — extraction and normalization logic."""
 
 import sys
 from pathlib import Path
 
 import pytest
 
-# The script lives in scripts/, not a package — add it to path
-sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
+# tools/ is not a package, so add it to the path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from analyze_schematics import (
     build_bom_entries,

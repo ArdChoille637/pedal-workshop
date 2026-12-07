@@ -18,9 +18,14 @@ WHAT IT MEASURES (fidelity: did the extractor read THIS image correctly?)
                            drawing has none)
   value accuracy           on parts whose ref matches: R/C/P by NUMERIC value (4k7 = 4.7k,
                            100n = .1uf), semis by part-number identity (324 ~ LM324). `strict`
-                           counts a bare-number cap (".022" vs "22n") as wrong, `lenient` as right
+                           counts a bare-number cap (".022" vs "22n") as wrong, `lenient` as right.
+                           Package and grade suffixes are ignored (TL072CP ~ TL072, BC109C ~ BC109).
+                           Parts whose truth value is blank, ? or unknown are left out of
+                           recall, precision and value accuracy
   pot taper                only where both sides state it
-  net F1                   over pin-pairs that share a net (candidates with a nets sheet only)
+  net F1                   over pin-pairs that share a net (candidates with a nets sheet only).
+                           Which end of a two-pin part is which, diode polarity included, is
+                           not scored: neither source defines it
   calibration              the same numbers split by the extractor's own confidence
 All ratios carry a 95% interval from a bootstrap over SCHEMATICS (errors cluster per drawing).
 It does NOT measure correctness of the drawing itself (wrong circuit under the title) — that is
@@ -42,7 +47,7 @@ from itertools import combinations
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from lint_extractions import lint, parse_value  # noqa: E402
+from lint_extractions import lint, parse_value, split_pin  # noqa: E402
 
 # ── thresholds (handoff v3 "Revised ship tiers") ─────────────────────────────
 STOP_BELOW = 0.90                      # point estimate of recall / passive value accuracy
@@ -69,8 +74,9 @@ def part_class(t: str | None) -> str | None:
 
 
 # ── value keys ───────────────────────────────────────────────────────────────
-# "10k LIN", "100kA" (letter after the number/unit), "B10k" (letter before the number)
-_TAPER = re.compile(r"\b(lin|log|rev)\b|(?<=[\dkKMmR.])([abc])\b|\b([abc])(?=\d)", re.IGNORECASE)
+# "10k LIN", "100kA" / "100k-A" (letter after the number/unit), "B10k" / "B 10k" (letter before)
+_TAPER = re.compile(r"\b(lin|log|rev)\b|(?<=[\dkKMmR.])[\s-]*([abc])\b|\b([abc])[\s-]*(?=\d)", re.IGNORECASE)
+UNREADABLE = {"", "?", "unknown"}
 _TAPER_MAP = {"lin": "B", "log": "A", "rev": "C", "a": "A", "b": "B", "c": "C"}
 _BARE = re.compile(r"^\s*(\d*\.?\d+)\s*$")
 
@@ -83,7 +89,7 @@ def taper_of(raw: str | None) -> str | None:
 
 
 def strip_taper(raw: str | None) -> str:
-    return _TAPER.sub("", raw or "").strip()
+    return _TAPER.sub("", raw or "").strip(" -")
 
 
 def _sig(num: float) -> float:
@@ -116,17 +122,32 @@ def semi_compare(a: str | None, b: str | None) -> str:
     x, y = _ident(a), _ident(b)
     if not x or not y:
         return "wrong"
-    if x == y:
-        return "match"
-    short, long_ = sorted((x, y), key=len)
-    if len(short) >= 3 and long_.endswith(short):
-        return "match"                                  # "LM324" ~ "324" (alias, same identity)
+    base = [re.sub(r"(?<=\d)[A-Z]{1,3}$", "", v) for v in (x, y)]   # "TL072CP" -> "TL072"
+    for pair in ((x, y), base):
+        short, long_ = sorted(pair, key=len)
+        if short == long_ or (len(short) >= 3 and long_.endswith(short)):
+            return "match"                              # "LM324" ~ "324" (alias, same identity)
     return "wrong"
 
 
+def semi_hits(truth: list[str], ext: list[str]) -> int:
+    """Pair up part numbers: exact ones first, so an alias cannot take their partner."""
+    left, hits = list(ext), 0
+    for same in (lambda a, b: _ident(a) == _ident(b) != "", lambda a, b: semi_compare(a, b) == "match"):
+        rest = []
+        for t in truth:
+            i = next((i for i, e in enumerate(left) if same(t, e)), None)
+            if i is None:
+                rest.append(t)
+            else:
+                del left[i]
+                hits += 1
+        truth = rest
+    return hits
+
+
 def bag_key(cls: str, raw: str | None):
-    if cls == "S":
-        return ("S", _ident(raw))
+    """Comparable value of an R, C or P part."""
     kind = "capacitor" if cls == "C" else "resistor"
     num, _ = parse_value(strip_taper(raw) if cls == "P" else raw, kind)
     if num is not None:
@@ -141,7 +162,7 @@ def bag_key(cls: str, raw: str | None):
 
 def read_truth(path: Path) -> list[dict]:
     rows = []
-    with open(path, newline="") as fh:
+    with open(path, newline="", encoding="utf-8-sig") as fh:      # Excel adds a byte-order mark
         for r in csv.DictReader(fh):
             r = {(k or "").strip().lower(): (v or "").strip() for k, v in r.items()}
             if not (r.get("type") or r.get("value") or r.get("ref")):
@@ -157,20 +178,39 @@ def read_nets(path: Path) -> list[set[str]]:
     nets = []
     if not path.exists():
         return nets
-    with open(path, newline="") as fh:
+    with open(path, newline="", encoding="utf-8-sig") as fh:      # Excel adds a byte-order mark
         for r in csv.DictReader(fh):
-            pins = {p.strip().upper() for p in (r.get("pins") or "").split() if p.strip()}
+            r = {(k or "").strip().lower(): v for k, v in r.items()}
+            pins = {p.upper() for p in (r.get("pins") or "").split()}
             if len(pins) >= 2:
                 nets.append(pins)
     return nets
 
 
-def pairs(nets) -> set[tuple[str, str]]:
-    out = set()
-    for n in nets:
-        for a, b in combinations(sorted(n), 2):
-            out.add((a, b))
+_LEGS = {"C": "1", "D": "1", "B": "2", "G": "2", "E": "3", "S": "3"}     # as in extraction_prompt.txt
+_THREE_LEGS = {"transistor", "jfet", "mosfet", "bjt", "npn", "pnp", "fet", "q"}
+_TWO_LEGS = {"diode", "d", "led", "zener", "photocell", "ldr"}
+
+
+def normalize_net(pins, types: dict[str, str]) -> list[str]:
+    """Write the pins of one net the same way for the truth and the extraction:
+    transistor legs as 1/2/3, two-pin parts as the bare ref, unscored parts left out."""
+    out = []
+    for token in pins:
+        ref, pin = split_pin(str(token).upper())
+        t = types.get(ref)
+        if t is not None and part_class(t) is None:     # jack, switch, battery...
+            continue
+        if t in _TWO_LEGS or part_class(t) in ("R", "C"):
+            out.append(ref)
+        else:
+            out.append(f"{ref}.{_LEGS.get(pin, pin) if t in _THREE_LEGS else pin}")
     return out
+
+
+def pairs(nets) -> Counter:
+    """Pin pairs that share a net. Counted, because two parts in parallel share two nets."""
+    return Counter((a, b) for n in nets for a, b in combinations(sorted(n), 2) if a != b)
 
 
 def score_one(slug: str, truth: list[dict], doc: dict, truth_nets: list[set[str]]) -> dict:
@@ -181,13 +221,23 @@ def score_one(slug: str, truth: list[dict], doc: dict, truth_nets: list[set[str]
             ext.append({"ref": str(p.get("ref") or "").upper().replace(" ", ""), "cls": cls,
                         "type": p.get("type", ""), "value": str(p.get("value") or "")})
 
+    # Parts the human could not read say nothing about the extractor: leave them out,
+    # together with the extraction's part of the same ref.
+    unreadable = [t for t in truth if t["value"].lower() in UNREADABLE]
+    readable = [t for t in truth if t["value"].lower() not in UNREADABLE]
+    skip = {(t["ref"], t["cls"]) for t in unreadable if t["ref"]}
+    judged = [e for e in ext if (e["ref"], e["cls"]) not in skip]
+
     # BOM bag
-    tb = Counter(bag_key(t["cls"], t["value"]) for t in truth)
-    eb = Counter(bag_key(e["cls"], e["value"]) for e in ext)
-    hit = tb & eb
-    by_cls = {c: {"truth": sum(1 for t in truth if t["cls"] == c),
-                  "ext": sum(1 for e in ext if e["cls"] == c),
-                  "hit": sum(v for k, v in hit.items() if k[0] == c)} for c in "RCPS"}
+    by_cls = {}
+    for c in "RCPS":
+        tv = [t["value"] for t in readable if t["cls"] == c]
+        ev = [e["value"] for e in judged if e["cls"] == c]
+        hit = (semi_hits(tv, ev) if c == "S" else
+               sum((Counter(bag_key(c, v) for v in tv) & Counter(bag_key(c, v) for v in ev)).values()))
+        # An unreadable part without a ref accounts for one extraction part that matched nothing.
+        no_ref = sum(1 for t in unreadable if t["cls"] == c and not t["ref"])
+        by_cls[c] = {"truth": len(tv), "ext": len(ev) - min(no_ref, len(ev) - hit), "hit": hit}
 
     # Ref-level
     ext_by_ref: dict[str, dict] = {}
@@ -204,6 +254,8 @@ def score_one(slug: str, truth: list[dict], doc: dict, truth_nets: list[set[str]
         ref_matched += 1
         if t["cls"] != e["cls"]:
             verdict = "type-wrong"
+        elif t["value"].lower() in UNREADABLE:
+            verdict = "truth-unreadable"
         elif t["cls"] == "S":
             verdict = semi_compare(t["value"], e["value"])
             vstat["semi"][1] += 1
@@ -230,13 +282,16 @@ def score_one(slug: str, truth: list[dict], doc: dict, truth_nets: list[set[str]
     net = None
     lint_tier = lint(doc)["tier"]
     if truth_nets and lint_tier == "netlist-candidate":
-        tp_pairs = pairs(truth_nets)
-        ep = pairs([{p.upper() for p in (n.get("pins") or [])} for n in (doc.get("nets") or [])])
-        net = {"tp": len(tp_pairs & ep), "fp": len(ep - tp_pairs), "fn": len(tp_pairs - ep)}
+        types = {str(p.get("ref") or "").upper(): str(p.get("type") or "").strip().lower()
+                 for p in doc.get("parts") or []}
+        types.update({t["ref"]: t["type"].strip().lower() for t in truth if t["ref"]})
+        tn = pairs(normalize_net(n, types) for n in truth_nets)
+        en = pairs(normalize_net(set(n.get("pins") or []), types) for n in (doc.get("nets") or []))
+        net = {"tp": (tn & en).total(), "fp": (en - tn).total(), "fn": (tn - en).total()}
 
     return {"slug": slug, "confidence": doc.get("confidence", ""), "tier": lint_tier,
-            "truth_n": len(truth), "ext_n": len(ext), "hit": sum(hit.values()),
-            "ref_matched": ref_matched, "by_cls": by_cls, "vstat": vstat, "net": net, "diff": diff}
+            **{f"{k}_n" if k != "hit" else k: sum(c[k] for c in by_cls.values()) for k in ("truth", "ext", "hit")},
+            "ref_n": len(truth), "ref_matched": ref_matched, "by_cls": by_cls, "vstat": vstat, "net": net, "diff": diff}
 
 
 # ── pooling + bootstrap ──────────────────────────────────────────────────────
@@ -253,7 +308,7 @@ METRICS = {
     "passive_lenient": (lambda r: r["vstat"]["passive"][1], lambda r: r["vstat"]["passive"][2]),
     "semi":      (lambda r: r["vstat"]["semi"][0], lambda r: r["vstat"]["semi"][1]),
     "taper":     (lambda r: r["vstat"]["taper"][0], lambda r: r["vstat"]["taper"][1]),
-    "ref_match": (lambda r: r["ref_matched"], lambda r: r["truth_n"]),
+    "ref_match": (lambda r: r["ref_matched"], lambda r: r["ref_n"]),
     **{f"recall_{c}": ((lambda r, c=c: r["by_cls"][c]["hit"]), (lambda r, c=c: r["by_cls"][c]["truth"]))
        for c in "RCPS"},
 }

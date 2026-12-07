@@ -10,7 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from score_pilot import (  # noqa: E402
-    report, score_dir, score_one, semi_compare, summarize, taper_of, value_compare,
+    read_nets, read_truth, report, score_dir, score_one, semi_compare, summarize, taper_of, value_compare,
 )
 
 
@@ -53,6 +53,8 @@ def test_value_wrong_missing_extra():
     ("C", ".022", "0.022", "match"), ("C", ".022", "22n", "unit-ambiguous"),
     ("C", ".022", "22p", "wrong"),
     ("P", "100kA", "100k", "match"), ("P", "B10k", "10k LIN", "match"),
+    ("P", "100k-A", "100k", "match"), ("P", "A 100k", "100k", "match"), ("P", "100k-LIN", "100k", "match"),
+    ("P", "100k-A", "10k", "wrong"),
 ])
 def test_value_compare(cls, a, b, expected):
     assert value_compare(cls, a, b) == expected
@@ -61,6 +63,7 @@ def test_value_compare(cls, a, b, expected):
 @pytest.mark.parametrize("a,b,expected", [
     ("LM324", "324", "match"), ("2N3904", "2n3904", "match"), ("TL072", "TL082", "wrong"),
     ("1N4148", "1N914", "wrong"), ("", "LM358", "wrong"),
+    ("TL072", "TL072CP", "match"), ("324N", "LM324", "match"), ("TL072CP", "TL082CP", "wrong"),
 ])
 def test_semi_compare(a, b, expected):
     assert semi_compare(a, b) == expected
@@ -68,6 +71,7 @@ def test_semi_compare(a, b, expected):
 
 def test_taper_extraction():
     assert taper_of("100kA") == "A" and taper_of("B10k") == "B" and taper_of("10k LIN") == "B"
+    assert taper_of("100k-A") == taper_of("100k A") == taper_of("A 100k") == "A"
     assert taper_of("50k rev") == "C" and taper_of("100k") is None
 
 
@@ -101,6 +105,40 @@ def test_netlist_f1_only_for_lint_candidates():
                     doc([("R1", "resistor", "10k"), ("C1", "capacitor", "100n")],
                         [{"name": "A", "pins": ["R1.1", "C1.2"]}]), tn)
     assert bad["net"] is None                             # fails lint coverage -> not scored
+
+
+def test_nets_ignore_leg_names_swapped_ends_and_jacks():
+    parts = [("C1", "capacitor", "100n"), ("R1", "resistor", "10k"), ("J1", "jack", "")]
+    nets = [{"name": "A", "pins": ["C1.1", "R1.2", "Q1.2", "J1.1"]}, {"name": "B", "pins": ["R1.1", "Q1.1", "J1.2"]},
+            {"name": "C", "pins": ["C1.2", "Q1.3"]}]
+    d = doc(parts, nets)
+    d["parts"].append({"ref": "Q1", "type": "transistor", "value": "2N3904", "pins": 3})
+    sheet = truth(("C1", "C", "capacitor", "100n"), ("R1", "R", "resistor", "10k"), ("Q1", "S", "transistor", "2N3904"))
+    right = [{"C1.1", "R1.1", "Q1.B"}, {"R1.2", "Q1.C"}, {"C1.2", "Q1.E"}]
+    assert score_one("x", sheet, d, right)["net"] == {"tp": 5, "fp": 0, "fn": 0}
+    swapped_legs = [{"C1.1", "R1.1", "Q1.C"}, {"R1.2", "Q1.B"}, {"C1.2", "Q1.E"}]
+    assert score_one("x", sheet, d, swapped_legs)["net"]["fp"] > 0
+
+
+def test_unreadable_truth_values_are_not_misses():
+    d = doc([("IC1", "ic", "324"), ("R1", "resistor", "unknown"), ("R2", "resistor", "47k")])
+    t = truth(("IC1", "S", "ic", "LM324"), ("R1", "R", "resistor", "?"), ("", "R", "resistor", "?"))
+    r = score_one("x", t, d, [])
+    assert (r["hit"], r["truth_n"], r["ext_n"]) == (1, 1, 1)
+    assert (r["ref_matched"], r["ref_n"]) == (2, 3)
+    assert r["vstat"]["passive"] == [0, 0, 0]
+
+
+def test_exact_part_numbers_pair_before_aliases():
+    t = truth(("", "S", "ic", "324"), ("", "S", "ic", "LM324"))
+    assert score_one("x", t, doc([("U1", "ic", "LM324"), ("U2", "ic", "324")]), [])["hit"] == 2
+
+
+def test_spreadsheet_byte_order_mark(tmp_path):
+    (tmp_path / "a.truth.csv").write_text("Ref,Type,Value\nR1,resistor,10k\n", encoding="utf-8-sig")
+    (tmp_path / "a.nets.csv").write_text("Pins,Net\nr1.1 c1.1,A\n", encoding="utf-8-sig")
+    assert read_truth(tmp_path / "a.truth.csv")[0]["ref"] == "R1"
+    assert read_nets(tmp_path / "a.nets.csv") == [{"R1.1", "C1.1"}]
 
 
 def _write(tmp: Path, slug: str, truth_rows: str, d: dict):

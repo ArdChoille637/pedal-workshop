@@ -22,8 +22,9 @@ features into the app. The app never imports or invokes a `pipeline/` module.
 
 ## Build
 ```sh
-cd native && ./launch.sh     # xcodegen (if needed) → build → install to /Applications → launch
+cd native && ./launch.sh     # xcodegen → Release build → quit app → install to /Applications → launch
 cd native && swift test      # WorkshopCore tests (use a temporary data folder, never your own)
+make test                    # the above + pipeline tests (pytest through uv)
 ```
 The Xcode project is generated from `native/project.yml` by **XcodeGen** and is
 gitignored — `project.yml` is the source of truth. macOS-only (one target,
@@ -31,7 +32,8 @@ scheme `PedalWorkshop-macOS`).
 
 ## Data model
 - Live user data: `~/Library/Application Support/PedalWorkshop/*.json`
-  (inventory, projects, BOMs). Seeded on first run from bundle Resources.
+  (inventory, projects, parts lists). Seeded on first run from bundle Resources.
+  Set `PEDALWORKSHOP_DATA_DIR` to use another folder during development.
 - State ownership: `WorkshopStore` (`@Observable @MainActor`) is the **only**
   gateway between views and persistence (`actor LocalDataStore`). Views call
   async store methods; never reach past the store into `LocalDataStore`.
@@ -42,8 +44,9 @@ scheme `PedalWorkshop-macOS`).
   schematic→project derivation (all that lives in the pipeline).
 
 ## Architecture notes
-- `BuildAnalyzer` aggregates per-project BOM demand by `StockKey` vs. on-hand
-  stock; `normalizeValue` handles `Ω`/`470r`/`4k7` forms.
+- `BuildAnalyzer` aggregates per-project BOM demand by `PartKey` vs. on-hand
+  stock. Passive values are compared by number (`4k7` = `4.7k`, `100n` = `0.1uF`);
+  other parts by trimmed, case-insensitive text.
 - `SupplierSearch.searchAll` queries **Mouser only** (Keychain key); Tayda, Love My
   Switches and Mammoth block scripted access, so they are reference-only.
-- Barcode parsing (GS1-128 / MH10.8.2) lives in `WorkshopCore`, unit-testable.
+- Barcode parsing (MH10.8.2 bag labels and plain part numbers) lives in `WorkshopCore`, unit-testable.

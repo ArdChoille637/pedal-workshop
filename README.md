@@ -7,10 +7,10 @@ a build analyzer, a schematic image browser, and live supplier price lookup.
 Built with **SwiftUI + Swift 6**. No backend, no accounts, no cloud — the app
 reads and writes plain JSON on your Mac.
 
-**Ports:** the same app is being ported to other platforms — a **Flet (Python)
-desktop** app in [`python/`](python/) and a **native Android (Kotlin/Compose)**
-app in [`android/`](android/). All three share the same data model, Build
-Analyzer algorithm, and Mouser search, so they behave identically.
+**Ports:** a **Flet (Python) desktop** app in [`python/`](python/) has the same
+data model, Build Analyzer rules, and Mouser search. The **Android (Kotlin)**
+port in [`android/`](android/) has only the data model and Build Analyzer so
+far; it has no UI yet, so there is no app to open.
 
 > **Scope:** Pedal Workshop is a self-contained desktop app. It contains **no
 > AI/LLM features** — it only reads static JSON. The separate, optional
@@ -24,9 +24,9 @@ Analyzer algorithm, and Mouser search, so they behave identically.
 
 - **Inventory** — track components with min-stock alerts, barcode entry
   (GS1-128 / MH10.8.2), category/value sorting, and quick +/- adjustments.
-- **Build Analyzer** — per-project BOM demand vs. on-hand stock, with
-  Ready / Almost-Ready-Not-Available states and value normalization
-  (`4k7`, `470R`, `Ω` all understood).
+- **Build Analyzer** — per-project parts demand vs. on-hand stock, with
+  Ready to Build / Almost Ready / Needs Parts groups. Equal values match however
+  they are written (`4k7` = `4.7k`, `100n` = `0.1uF`).
 - **Schematic browser** — grid + detail viewer for images and multi-page PDFs
   (PDFKit) with zoom and quick open / reveal in Finder.
 - **Supplier price lookup** — live keyword search against Mouser (free,
@@ -36,25 +36,28 @@ Analyzer algorithm, and Mouser search, so they behave identically.
 ## Requirements
 
 - macOS 26+ and Xcode 26+
-- [XcodeGen](https://github.com/yonsg/XcodeGen) (`brew install xcodegen`) —
+- [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`) —
   the Xcode project is generated from [`native/project.yml`](native/project.yml)
 
 ## Build & run
 
 ```sh
 cd native
-./launch.sh        # generates the project if needed, builds, installs to /Applications, launches
+./launch.sh        # generates the project, builds, installs to /Applications, launches
 ```
 
-`launch.sh` is the single front door. It runs `xcodegen generate` on a fresh
-clone, does an incremental Debug build of the `PedalWorkshop-macOS` scheme,
-installs **Pedal Workshop.app** to `/Applications`, and opens it.
+`launch.sh` is the single front door. It regenerates the Xcode
+project, does an incremental Release build of the `PedalWorkshop-macOS` scheme,
+quits the app if it is open, installs **Pedal Workshop.app** to `/Applications`,
+and opens it. If any step fails, the app you already had stays installed.
+
+Run the tests with `make test` (needs [uv](https://docs.astral.sh/uv/)).
 
 ## Where your data lives
 
 | Data | Location |
 |---|---|
-| Your inventory, projects, BOMs (live) | `~/Library/Application Support/PedalWorkshop/*.json` |
+| Your inventory, projects, parts lists (live) | `~/Library/Application Support/PedalWorkshop/*.json` |
 | First-run seed defaults (shipped) | `native/Sources/WorkshopCore/Resources/*.json` |
 | Your schematic library (yours to provide) | any folder; index it with pipeline/tools |
 
@@ -75,8 +78,8 @@ self-contained.
 
 ```
 native/      the macOS app (SwiftUI) + WorkshopCore Swift package
-python/      Flet (Python) desktop port — see python/README.md
-android/     native Android (Kotlin + Jetpack Compose) port
+python/      Flet (Python) desktop port — see python/PORT-NOTES.md
+android/     Android (Kotlin) port: data model + Build Analyzer only, no UI yet
 pipeline/    optional offline schematic→KiCad batch tooling (see pipeline/README.md)
 seeds/       generic default inventory / suppliers / sample project
 ```

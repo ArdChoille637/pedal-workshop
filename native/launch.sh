@@ -1,78 +1,106 @@
 #!/bin/bash
-# Build (incremental) and launch Pedal Workshop
+# Build, install and launch Pedal Workshop.
+# The installed app is replaced only after a successful build and a complete copy.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 SCHEME="PedalWorkshop-macOS"
 PROJECT="PedalWorkshop.xcodeproj"
-CONFIG="Debug"
+CONFIG="Release"
+INSTALLED="/Applications/Pedal Workshop.app"
+EXECUTABLE="$INSTALLED/Contents/MacOS/Pedal Workshop"
+# Hidden siblings: a rename inside one folder cannot stop halfway.
+NEW="/Applications/.Pedal Workshop.app.new"
+OLD="/Applications/.Pedal Workshop.app.old"
 
-# ── Generate the Xcode project from project.yml if missing ───────────────────
-# PedalWorkshop.xcodeproj is gitignored; project.yml is the source of truth.
-# A fresh clone has no .xcodeproj, so generate it with XcodeGen.
-if [[ ! -d "$PROJECT" ]]; then
-  if command -v xcodegen >/dev/null 2>&1; then
-    echo "Generating $PROJECT from project.yml…"
-    xcodegen generate
-  else
-    echo "error: $PROJECT is missing and 'xcodegen' is not installed." >&2
-    echo "       Install it with:  brew install xcodegen" >&2
-    echo "       then re-run ./launch.sh" >&2
-    exit 1
+LOG=$(mktemp "${TMPDIR:-/tmp}/pedal-workshop-build.XXXXXX")
+
+# Runs however the script ends, so a failed swap always puts the old app back.
+cleanup() {
+  rm -f "$LOG"
+  if [[ ! -e "$INSTALLED" && -e "$OLD" ]]; then
+    mv "$OLD" "$INSTALLED"
   fi
-fi
+  rm -rf "$NEW"
+}
+trap cleanup EXIT
 
-# ── Resolve build product directory (fast — no compilation) ──────────────────
-# NB: field-based awk, not /^\s+…/ — macOS BSD awk has no \s escape.
-BUILD_DIR=$(xcodebuild \
-  -project       "$PROJECT" \
-  -scheme        "$SCHEME" \
-  -configuration "$CONFIG" \
-  -showBuildSettings 2>/dev/null \
-  | awk '$1 == "BUILT_PRODUCTS_DIR" { print $3; exit }')
-
-if [[ -z "$BUILD_DIR" ]]; then
-  echo "error: Could not resolve build directory." >&2
-  echo "       Is Xcode installed? Run: xcodebuild -list" >&2
+# ── Generate the Xcode project ───────────────────────────────────────────────
+# project.yml is the source of truth; generating every time picks up its changes
+# and any new source files.
+if command -v xcodegen >/dev/null 2>&1; then
+  xcodegen generate --quiet
+elif [[ ! -d "$PROJECT" ]]; then
+  echo "error: $PROJECT is missing and 'xcodegen' is not installed." >&2
+  echo "       Install it with:  brew install xcodegen" >&2
+  echo "       then re-run ./launch.sh" >&2
   exit 1
+else
+  echo "warning: xcodegen is not installed; $PROJECT may be out of date." >&2
 fi
 
-APP="$BUILD_DIR/Pedal Workshop.app"
+# ── Build ────────────────────────────────────────────────────────────────────
+BUILD=(xcodebuild -project "$PROJECT" -scheme "$SCHEME" -configuration "$CONFIG"
+       -destination "platform=macOS" ONLY_ACTIVE_ARCH=YES)
 
-# ── Incremental build ─────────────────────────────────────────────────────────
-echo "Building $SCHEME…"
-LOG=$(mktemp /tmp/pedal-workshop-build.XXXXXX)
-trap 'rm -f "$LOG"' EXIT
-
-xcodebuild \
-  -project       "$PROJECT" \
-  -scheme        "$SCHEME" \
-  -configuration "$CONFIG" \
-  -destination   "platform=macOS" \
-  ONLY_ACTIVE_ARCH=YES \
-  build >"$LOG" 2>&1 || true
+echo "Building $SCHEME ($CONFIG)…"
+STATUS=0
+"${BUILD[@]}" build >"$LOG" 2>&1 || STATUS=$?
 
 # Print only meaningful lines (errors, warnings, result)
 grep -E "(error:|warning:|BUILD SUCCEEDED|BUILD FAILED)" "$LOG" \
   | grep -v appintentsmetadataprocessor \
   || true
 
-if grep -q "BUILD FAILED" "$LOG"; then
+if [[ $STATUS -ne 0 ]]; then
   echo "" >&2
-  echo "Build failed. For full output run:" >&2
-  echo "  xcodebuild -project $PROJECT -scheme $SCHEME build" >&2
+  echo "Build failed (xcodebuild exit status $STATUS). Last lines of the log:" >&2
+  tail -20 "$LOG" >&2
   exit 1
 fi
 
-echo "Build succeeded."
+# awk reads to the end: stopping early would make xcodebuild fail with a broken pipe.
+BUILD_DIR=$("${BUILD[@]}" -showBuildSettings 2>/dev/null \
+  | awk '/^ *BUILT_PRODUCTS_DIR = / && !found { sub(/^ *BUILT_PRODUCTS_DIR = /, ""); print; found = 1 }') \
+  || true
+APP="$BUILD_DIR/Pedal Workshop.app"
+if [[ -z "$BUILD_DIR" || ! -d "$APP" ]]; then
+  echo "error: the build finished, but the app was not found in '$BUILD_DIR'." >&2
+  exit 1
+fi
 
-# ── Install to /Applications + launch ─────────────────────────────────────────
-INSTALLED="/Applications/Pedal Workshop.app"
+# ── Install ──────────────────────────────────────────────────────────────────
+# Compares whole executable paths, so no other process can match.
+is_running() {
+  [[ $'\n'"$(ps -xwwo comm=)"$'\n' == *$'\n'"$EXECUTABLE"$'\n'* ]]
+}
+
 echo "Installing to $INSTALLED…"
-pkill -f "Pedal Workshop" 2>/dev/null || true
-sleep 0.3
-rm -rf "$INSTALLED"
-cp -R "$APP" "$INSTALLED"
+rm -rf "$NEW"
+ditto "$APP" "$NEW"
+
+if is_running; then
+  echo "Quitting the running app…"
+  osascript -e 'with timeout of 10 seconds' \
+            -e "tell application \"$INSTALLED\" to quit" \
+            -e 'end timeout' >/dev/null 2>&1 || true
+  for _ in {1..50}; do
+    is_running || break
+    sleep 0.2
+  done
+  # Never force it: an open form with unsaved work can be what keeps it running.
+  if is_running; then
+    echo "error: Pedal Workshop is still open. Quit it, then run ./launch.sh again." >&2
+    exit 1
+  fi
+fi
+
+if [[ -e "$INSTALLED" ]]; then
+  rm -rf "$OLD"
+  mv "$INSTALLED" "$OLD"
+fi
+mv "$NEW" "$INSTALLED"
+rm -rf "$OLD"
 
 echo "Launching Pedal Workshop…"
 open "$INSTALLED"

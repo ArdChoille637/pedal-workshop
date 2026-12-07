@@ -31,14 +31,17 @@ the app. Please keep that boundary intact.
 ```sh
 brew install xcodegen
 cd native && ./launch.sh      # generates project, builds, installs, launches
+cd native && swift test       # WorkshopCore tests
 ```
 
-### Pipeline (optional)
+### Pipeline (optional, Python 3.10 or newer)
 ```sh
 cd pipeline
 python3 -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
 brew install tesseract poppler kicad
+# tests, from the repo root:
+uv run --no-project --python '>=3.10' --with pytest --with pillow python -m pytest pipeline/tools/tests
 ```
 
 ## Making changes
@@ -46,7 +49,7 @@ brew install tesseract poppler kicad
 1. **Fork** and branch: `git checkout -b feature/my-thing`
 2. **Small, focused commits** — one logical change each
 3. **Comment the _why_**, not the _what_
-4. **Build/test** before opening a PR (`cd native && ./launch.sh`)
+4. **Build/test** before opening a PR (`make test`, then `cd native && ./launch.sh`)
 5. **Open a PR** against `main` with a clear description
 
 ## Code style
