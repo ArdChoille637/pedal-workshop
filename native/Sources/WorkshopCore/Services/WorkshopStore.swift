@@ -3,79 +3,56 @@
 // https://github.com/ArdChoille637/pedal-workshop
 
 import Foundation
+
 import Observation
 
 // MARK: – WorkshopStore
 //
-// PURPOSE:
-//   The single @Observable store that drives every SwiftUI view in the app.
-//   Views read from it via `@Environment(WorkshopStore.self)` and call its
-//   async methods to mutate data.
+// The state behind every view. Views read it through
+// `@Environment(WorkshopStore.self)` and change data only through its methods.
 //
-// ARCHITECTURE:
-//   • @MainActor — all published state is mutated on the main thread so SwiftUI
-//     receives updates correctly.  Expensive work is dispatched through the actor
-//     isolation of LocalDataStore (a separate `actor`).
-//   • @Observable (Swift 5.9+) — replaces ObservableObject/Published boilerplate.
-//     Each stored property is automatically tracked; only accessed properties
-//     trigger view re-renders.
-//   • Singleton (shared) — one store for the whole app.  Tests can create their
-//     own instance if needed, but the UI always uses WorkshopStore.shared.
-//
-// TO ADD NEW STATE:
-//   1. Add a `public var myThings: [MyThing] = []` property.
-//   2. Add a load call in `loadAll()`.
-//   3. Add CRUD methods that call through to LocalDataStore and update the array.
-//   4. Call `recomputeTiers()` after any mutation that affects build readiness.
+// Methods that change data throw. A form sheet catches the error and shows it
+// next to the user's input; other views use `perform`, which puts it in
+// `error` for the main window's alert.
 
 @Observable
 @MainActor
 public final class WorkshopStore {
 
-    // MARK: – Singleton
-
     public static let shared = WorkshopStore()
 
-    // Private reference to the file-backed data layer.
-    // All calls to `store` hop to the LocalDataStore actor's serial executor,
-    // so mutations are always thread-safe even though we `await` them on MainActor.
     private let store: LocalDataStore
 
-    // MARK: – Published state
+    // MARK: – State
 
-    /// Dashboard aggregates computed by BuildAnalyzer.
-    public var summary:    DashboardSummary?
-    /// Projects sorted into Ready / ARNA tiers.
-    public var buildTiers: BuildTiers?
+    /// Nil until components, projects and parts lists have all loaded.
+    public private(set) var summary:    DashboardSummary?
+    public private(set) var buildTiers: BuildTiers?
 
-    public var components:       [Component]       = []
-    public var projects:         [Project]         = []
-    public var suppliers:        [Supplier]        = []
-    public var schematics:       [Schematic]       = []
-    public var supplierListings: [SupplierListing] = []
-    public var clients:          [Client]          = []
-    public var jobs:             [Job]             = []
+    public private(set) var components:       [Component]       = []
+    public private(set) var projects:         [Project]         = []
+    /// Parts-list rows of every project.
+    public private(set) var bomItems:         [BOMItem]         = []
+    public private(set) var suppliers:        [Supplier]        = []
+    public private(set) var schematics:       [Schematic]       = []
+    public private(set) var supplierListings: [SupplierListing] = []
+    public private(set) var clients:          [Client]          = []
+    public private(set) var jobs:             [Job]             = []
+    /// False when the file could not be read, so an empty list doesn't mean "none".
+    public private(set) var clientsLoaded = false
+    public private(set) var jobsLoaded    = false
 
-    /// Set to true while any async load is in progress.  Use for progress indicators.
-    public var isLoading = false
-    /// Localised error message from the most recent failed operation, or nil.
-    /// Views should surface this in an alert or status bar.
+    private var loadsInProgress = 0
+    public var isLoading: Bool { loadsInProgress > 0 }
+
+    /// Message for the main window's alert, which sets it back to nil.
     public var error: String?
 
-    // MARK: – Search / filter state
-    //
-    // These are bound directly to searchable/picker controls via @Bindable.
-    // Filtering is computed (see filteredComponents) rather than re-fetched from
-    // disk, so it's instant.
+    // MARK: – Inventory search and filter
 
-    public var componentSearch   = ""   // free-text search across value, desc, MPN
-    public var componentCategory = ""   // exact category filter ("resistor", etc.)
+    public var componentSearch   = ""
+    public var componentCategory = ""
 
-    // MARK: – Computed properties
-
-    /// Components filtered by the current search and category state.
-    /// O(n) on every access — cheap enough for typical inventory sizes (< 5 000 items).
-    /// For larger catalogs, cache this in a @State or debounce the search input.
     public var filteredComponents: [Component] {
         components.filter { c in
             (componentCategory.isEmpty || c.category == componentCategory) &&
@@ -87,10 +64,8 @@ public final class WorkshopStore {
         }
     }
 
-    /// Components whose on-hand quantity is below their minimum threshold.
     public var lowStockComponents: [Component] { components.filter(\.isLowStock) }
 
-    /// Sorted unique list of category strings for the picker UI.
     public var componentCategories: [String] {
         Array(Set(components.map(\.category))).sorted()
     }
@@ -99,332 +74,261 @@ public final class WorkshopStore {
 
     private init() {
         store = .shared
-        // Migrate any API key that was previously stored in UserDefaults.
-        // This is a one-time migration; after it runs the key lives in the Keychain.
-        KeychainHelper.migrateFromDefaults(key: "mouser_api_key")
+        KeychainHelper.migrateFromDefaults(key: Self.mouserKeyName)
+        // If the keychain can't answer, assume a key: a search then reports the real problem.
+        hasMouserKey = (try? KeychainHelper.exists(Self.mouserKeyName)) ?? true
     }
 
-    /// For tests: a store backed by its own data directory.
+    /// For tests: its own data folder, and no keychain access.
     init(store: LocalDataStore) {
         self.store = store
+        hasMouserKey = false
     }
 
-    // MARK: – Load all data
+    /// The folder that holds the data files.
+    public var dataDirectory: URL { store.dataDirectory }
 
-    /// Loads every collection from disk and recomputes build tiers.
-    /// Call this on app launch and whenever you want a full refresh.
-    ///
-    /// Loading is sequential through the LocalDataStore actor to avoid
-    /// concurrent file reads on the same cache.  Total time is typically
-    /// < 100 ms for a full inventory.
-    public func loadAll() async {
-        isLoading = true
-        defer { isLoading = false }
-        do {
-            let comps  = try await store.fetchComponents()
-            let projs  = try await store.fetchProjects()
-            let sups   = try await store.fetchSuppliers()
-            let schems = try await store.fetchSchematics()
-            let allBOM = try await store.fetchAllBOMItems()
-            let listings = (try? await store.fetchSupplierListings()) ?? []
-            clients = try await store.fetchClients()
-            jobs    = try await store.fetchJobs()
+    // MARK: – Loading
 
-            components       = comps
-            projects         = projs
-            suppliers        = sups
-            schematics       = schems
-            supplierListings = listings
+    private var hasLoaded = false
+    /// The load problems last put in `error`, so a later good load can clear
+    /// them without hiding a different error.
+    private var loadError: String?
 
-            // BuildAnalyzer is pure computation — no I/O — so calling it on
-            // MainActor is fine; it finishes in microseconds.
-            let tiers = BuildAnalyzer.analyze(
-                projects:   projs,
-                bomItems:   allBOM,
-                components: comps
-            )
+    /// Loads everything once. For views' `.task`.
+    public func loadIfNeeded() async {
+        if !hasLoaded { await loadAll() }
+    }
+
+    /// Loads every collection. One unreadable file doesn't affect the others;
+    /// `error` then lists what failed.
+    public func loadAll() async { await load(reload: false) }
+
+    /// Reads the files again, picking up edits made outside the app.
+    public func refresh() async { await load(reload: true) }
+
+    private func load(reload: Bool) async {
+        loadsInProgress += 1
+        defer { loadsInProgress -= 1 }
+        let snapshot = await store.snapshot(reload: reload)
+        apply(snapshot)
+        hasLoaded = true
+        if error == loadError { error = nil }
+        loadError = snapshot.failures.isEmpty ? nil : snapshot.failures.joined(separator: "\n\n")
+        if let loadError { error = loadError }
+    }
+
+    private var appliedVersion = 0
+
+    /// Shows the data layer's state. Snapshots can arrive out of order, so an
+    /// older one never replaces a newer one. A collection that failed to load
+    /// keeps what was shown before.
+    private func apply(_ new: LocalDataStore.Snapshot) {
+        guard new.version > appliedVersion else { return }
+        appliedVersion = new.version
+
+        // Unchanged collections are not assigned, so their views don't redraw.
+        func update<T: Equatable>(_ path: ReferenceWritableKeyPath<WorkshopStore, [T]>, _ value: [T]?) {
+            if let value, value != self[keyPath: path] { self[keyPath: path] = value }
+        }
+        update(\.components, new.components)
+        update(\.projects, new.projects)
+        update(\.bomItems, new.bomItems)
+        update(\.suppliers, new.suppliers)
+        update(\.schematics, new.schematics)
+        update(\.supplierListings, new.supplierListings)
+        update(\.clients, new.clients)
+        update(\.jobs, new.jobs)
+        clientsLoaded = new.clients != nil
+        jobsLoaded = new.jobs != nil
+
+        bestListings = Dictionary(grouping: supplierListings, by: \.componentId)
+            .compactMapValues { BuildAnalyzer.cheapest($0) }
+        // The last part of the filtered category may be gone.
+        if !componentCategory.isEmpty, !components.contains(where: { $0.category == componentCategory }) {
+            componentCategory = ""
+        }
+
+        if new.components != nil, new.projects != nil, new.bomItems != nil {
+            let tiers = BuildAnalyzer.analyze(projects: projects, bomItems: bomItems, components: components)
             buildTiers = tiers
-            summary    = BuildAnalyzer.summary(components: comps, projects: projs, tiers: tiers)
+            summary = BuildAnalyzer.summary(components: components, projects: projects, tiers: tiers)
+        } else {
+            buildTiers = nil
+            summary = nil
+        }
+    }
 
+    // MARK: – Changing data
+
+    /// Runs a change and puts any error in `error`.
+    public func perform(_ work: @MainActor () async throws -> Void) async {
+        do { try await work() } catch { self.error = error.localizedDescription }
+    }
+
+    /// Runs one change in the data layer, then shows the result. Also after a
+    /// failure, because a two-file delete may have done its first half.
+    private func change<T: Sendable>(_ work: (LocalDataStore) async throws -> T) async throws -> T {
+        do {
+            let result = try await work(store)
+            apply(await store.snapshot())
+            return result
         } catch {
-            self.error = error.localizedDescription
+            apply(await store.snapshot())
+            throw error
         }
     }
 
-    // MARK: – Quantity adjustment
+    /// Adds `delta` pieces, or removes them if negative. Stock stops at 0.
+    public func adjustQuantity(component: Component, delta: Int) async throws {
+        _ = try await change { try await $0.adjustQuantity(id: component.id, delta: delta) }
+    }
 
-    /// Increment or decrement a component's on-hand quantity.
-    /// `delta` is positive to add stock, negative to consume it.
-    /// Quantity floors at 0 (see LocalDataStore.adjustQuantity).
-    public func adjustQuantity(component: Component, delta: Int) async {
+    @discardableResult
+    public func addComponent(_ form: ComponentForm) async throws -> Component {
+        let new = try await change { try await $0.addComponent(form) }
+        // A part hidden by the filter looks unsaved and gets added twice.
+        if !filteredComponents.contains(where: { $0.id == new.id }) {
+            componentCategory = ""
+            componentSearch = ""
+        }
+        return new
+    }
+
+    public func updateComponent(_ component: Component) async throws {
+        _ = try await change { try await $0.updateComponent(component) }
+    }
+
+    /// Also deletes the part's saved prices and unlinks parts-list rows.
+    public func deleteComponent(_ component: Component) async throws {
+        try await change { try await $0.deleteComponent(id: component.id) }
+    }
+
+    @discardableResult
+    public func addProject(_ form: ProjectForm) async throws -> Project {
+        try await change { try await $0.addProject(form) }
+    }
+
+    public func updateProject(_ project: Project) async throws {
+        _ = try await change { try await $0.updateProject(project) }
+    }
+
+    /// Also deletes the project's parts list. Client jobs are kept without the link.
+    public func deleteProject(_ project: Project) async throws {
+        try await change { try await $0.deleteProject(id: project.id) }
+    }
+
+    @discardableResult
+    public func addClient(_ form: ClientForm) async throws -> Client {
+        try await change { try await $0.addClient(form) }
+    }
+
+    public func updateClient(_ client: Client) async throws {
+        _ = try await change { try await $0.updateClient(client) }
+    }
+
+    /// Also deletes the client's jobs.
+    public func deleteClient(_ client: Client) async throws {
+        try await change { try await $0.deleteClient(id: client.id) }
+    }
+
+    @discardableResult
+    public func addJob(_ form: JobForm, for client: Client) async throws -> Job {
+        try await change { try await $0.addJob(form, for: client.id) }
+    }
+
+    public func updateJob(_ job: Job) async throws {
+        _ = try await change { try await $0.updateJob(job) }
+    }
+
+    public func deleteJob(_ job: Job) async throws {
+        try await change { try await $0.deleteJob(id: job.id) }
+    }
+
+    public func bomItems(for project: Project) -> [BOMItem] {
+        bomItems.filter { $0.projectId == project.id }
+    }
+
+    @discardableResult
+    public func addBOMItem(_ form: BOMItemForm, to project: Project) async throws -> BOMItem {
+        try await change { try await $0.addBOMItem(form, projectId: project.id) }
+    }
+
+    public func updateBOMItem(_ item: BOMItem) async throws {
+        _ = try await change { try await $0.updateBOMItem(item) }
+    }
+
+    public func deleteBOMItem(_ item: BOMItem) async throws {
+        try await change { try await $0.deleteBOMItem(id: item.id) }
+    }
+
+    // MARK: – Supplier prices
+
+    private static let mouserKeyName = "mouser_api_key"
+
+    /// Whether a Mouser key is stored. Remembered here so views don't ask the
+    /// keychain each time they redraw.
+    public private(set) var hasMouserKey: Bool
+
+    /// Reads the key from the keychain, which may ask the user for access.
+    /// Call it once when a view appears, never in a view's body.
+    public func mouserAPIKey() throws -> String? {
+        let key = try KeychainHelper.read(Self.mouserKeyName)
+        hasMouserKey = key != nil
+        return key
+    }
+
+    /// Stores the trimmed key; an empty one deletes it. If this throws, the
+    /// old key is still stored.
+    public func setMouserAPIKey(_ key: String) throws {
+        let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if key.isEmpty {
+            try KeychainHelper.delete(Self.mouserKeyName)
+        } else {
+            try KeychainHelper.set(key, forKey: Self.mouserKeyName)
+        }
+        // Otherwise a plain-text key from an old version would come back.
+        UserDefaults.standard.removeObject(forKey: Self.mouserKeyName)
+        hasMouserKey = !key.isEmpty
+    }
+
+    /// Searches Mouser. Without a key the outcome is empty; check `hasMouserKey`.
+    public func searchSuppliers(query: String) async -> SupplierSearchOutcome {
         do {
-            let updated = try await store.adjustQuantity(id: component.id, delta: delta)
-            if let idx = components.firstIndex(where: { $0.id == component.id }) {
-                components[idx] = updated
-            }
-            await recomputeTiers()
+            let key = try mouserAPIKey() ?? ""
+            return await SupplierSearchService.shared.searchAll(query: query, mouserKey: key)
         } catch {
-            self.error = error.localizedDescription
+            return SupplierSearchOutcome(
+                results: [], failures: ["The saved Mouser key could not be read. \(error.localizedDescription)"])
         }
     }
 
-    // MARK: – Component CRUD
-
-    public func addComponent(_ form: ComponentForm) async {
-        do {
-            let new = try await store.addComponent(form)
-            components.append(new)
-            await recomputeTiers()
-        } catch {
-            self.error = error.localizedDescription
+    /// Saves a search result as a price for `component`. Results without a price are refused.
+    @discardableResult
+    public func saveSupplierListing(
+        _ result: SupplierSearchResult, for component: Component
+    ) async throws -> SupplierListing {
+        guard let supplier = suppliers.first(where: { $0.slug == result.supplierSlug }) else {
+            throw DataError.unknownSupplier(result.supplierName)
+        }
+        return try await change {
+            try await $0.saveSupplierListing(result: result, supplierId: supplier.id, componentId: component.id)
         }
     }
 
-    public func updateComponent(_ component: Component) async {
-        do {
-            let updated = try await store.updateComponent(component)
-            if let idx = components.firstIndex(where: { $0.id == updated.id }) {
-                components[idx] = updated
-            }
-            await recomputeTiers()
-        } catch {
-            self.error = error.localizedDescription
-        }
+    public func deleteSupplierListing(_ listing: SupplierListing) async throws {
+        try await change { try await $0.deleteSupplierListing(id: listing.id) }
     }
 
-    public func deleteComponent(_ component: Component) async {
-        do {
-            try await store.deleteComponent(id: component.id)
-            components.removeAll { $0.id == component.id }
-            await recomputeTiers()
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-
-    // MARK: – Project CRUD
-
-    public func addProject(_ form: ProjectForm) async {
-        do {
-            let new = try await store.addProject(form)
-            projects.append(new)
-            await recomputeTiers()
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-
-    public func updateProject(_ project: Project) async {
-        do {
-            let updated = try await store.updateProject(project)
-            if let idx = projects.firstIndex(where: { $0.id == updated.id }) {
-                projects[idx] = updated
-            }
-            await recomputeTiers()
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-
-    public func deleteProject(_ project: Project) async {
-        do {
-            try await store.deleteProject(id: project.id)
-            projects.removeAll { $0.id == project.id }
-            await recomputeTiers()
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-
-    // MARK: – Client & Job CRUD
-
-    public func addClient(_ form: ClientForm) async {
-        do { clients.append(try await store.addClient(form)) }
-        catch { self.error = error.localizedDescription }
-    }
-
-    public func updateClient(_ client: Client) async {
-        do {
-            let u = try await store.updateClient(client)
-            if let i = clients.firstIndex(where: { $0.id == u.id }) { clients[i] = u }
-        } catch { self.error = error.localizedDescription }
-    }
-
-    public func deleteClient(_ client: Client) async {
-        do {
-            try await store.deleteClient(id: client.id)
-            clients.removeAll { $0.id == client.id }
-            jobs.removeAll { $0.clientId == client.id }
-        } catch { self.error = error.localizedDescription }
-    }
-
-    public func addJob(_ form: JobForm, for client: Client) async {
-        do { jobs.append(try await store.addJob(form, for: client.id)) }
-        catch { self.error = error.localizedDescription }
-    }
-
-    public func updateJob(_ job: Job) async {
-        do {
-            let u = try await store.updateJob(job)
-            if let i = jobs.firstIndex(where: { $0.id == u.id }) { jobs[i] = u }
-        } catch { self.error = error.localizedDescription }
-    }
-
-    public func deleteJob(_ job: Job) async {
-        do {
-            try await store.deleteJob(id: job.id)
-            jobs.removeAll { $0.id == job.id }
-        } catch { self.error = error.localizedDescription }
-    }
-
-    // MARK: – BOM CRUD
-
-    /// The BOM rows of one project. Returns an empty list and sets `error`
-    /// if they can't be read.
-    public func bomItems(for project: Project) async -> [BOMItem] {
-        do {
-            return try await store.fetchBOMItems(projectId: project.id)
-        } catch {
-            self.error = error.localizedDescription
-            return []
-        }
-    }
-
-    public func updateBOMItem(_ item: BOMItem) async {
-        do {
-            _ = try await store.updateBOMItem(item)
-            await recomputeTiers()
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-
-    public func addBOMItem(_ form: BOMItemForm, to project: Project) async {
-        do {
-            _ = try await store.addBOMItem(form, projectId: project.id)
-            await recomputeTiers()
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-
-    public func deleteBOMItem(_ item: BOMItem) async {
-        do {
-            try await store.deleteBOMItem(id: item.id)
-            await recomputeTiers()
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-
-    // MARK: – Convenience refreshes
-    //
-    // These all call loadAll() — cheap since LocalDataStore caches in memory.
-    // If collections become large, consider loading only the changed collection.
-
-    public func loadComponents() async { await loadAll() }
-    public func loadProjects()   async { await loadAll() }
-    public func loadSuppliers()  async { await loadAll() }
-
-    // MARK: – Supplier price lookup
-
-    /// The Mouser API key is stored in the Keychain (not UserDefaults) for security.
-    ///
-    /// Get a free key at https://www.mouser.com/api-hub/
-    /// The key is read/written through KeychainHelper — it never touches UserDefaults.
-    public var mouserAPIKey: String {
-        get { KeychainHelper.get("mouser_api_key") ?? "" }
-        set {
-            if newValue.isEmpty {
-                KeychainHelper.delete("mouser_api_key")
-            } else {
-                KeychainHelper.set(newValue, forKey: "mouser_api_key")
-            }
-        }
-    }
-
-    /// Human-readable notes for suppliers that errored during the last search
-    /// (e.g. "Mammoth: HTTP 429"). Empty when every supplier responded.
-    /// Distinct from `error` — a supplier being down is a notice, not a failure.
-    public var supplierSearchNotices: [String] = []
-
-    /// Search all configured suppliers in parallel.
-    /// Mammoth requires no key; Mouser is included only if `mouserAPIKey` is
-    /// non-empty. Per-supplier failures land in `supplierSearchNotices`.
-    public func searchSuppliers(query: String) async -> [SupplierSearchResult] {
-        let outcome = await SupplierSearchService.shared.searchAll(query: query, mouserKey: mouserAPIKey)
-        supplierSearchNotices = outcome.failures
-        return outcome.results
-    }
-
-    /// Persist a supplier search result linked to a component.
-    /// If a listing for the same supplier + SKU already exists it is updated.
-    public func saveSupplierListing(_ result: SupplierSearchResult, for component: Component) async {
-        guard let supplierId = supplierIdForSlug(result.supplierSlug) else {
-            // Refuse to persist a dangling supplier_id: 0 reference.
-            self.error = "Unknown supplier '\(result.supplierSlug)' — listing not saved."
-            return
-        }
-        do {
-            let listing = try await store.saveSupplierListing(
-                result: result, supplierId: supplierId, componentId: component.id
-            )
-            if let idx = supplierListings.firstIndex(where: { $0.id == listing.id }) {
-                supplierListings[idx] = listing
-            } else {
-                supplierListings.append(listing)
-            }
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-
-    public func deleteSupplierListing(_ listing: SupplierListing) async {
-        do {
-            try await store.deleteSupplierListing(id: listing.id)
-            supplierListings.removeAll { $0.id == listing.id }
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-
-    /// All saved listings for a specific component.
     public func listingsFor(_ component: Component) -> [SupplierListing] {
         supplierListings.filter { $0.componentId == component.id }
     }
 
-    /// The cheapest in-stock listing for a component, or nil if none saved.
+    /// Cheapest listing per component id.
+    private var bestListings: [Int?: SupplierListing] = [:]
+
+    /// The cheapest in-stock price at which one piece can be bought.
     public func cheapestListing(for component: Component) -> SupplierListing? {
-        listingsFor(component).filter { $0.inStock }.min(by: { $0.price < $1.price })
-    }
-
-    public func schematicFileURL(for schematic: Schematic) -> URL? {
-        schematic.fileURL
-    }
-
-    // MARK: – Private helpers
-
-    /// Re-run the build analyzer after any mutation that affects part availability.
-    /// This is fast (pure in-memory computation) so calling it on every write is fine.
-    func recomputeTiers() async {
-        do {
-            let allBOM = try await store.fetchAllBOMItems()
-            let tiers  = BuildAnalyzer.analyze(
-                projects:   projects,
-                bomItems:   allBOM,
-                components: components
-            )
-            buildTiers = tiers
-            summary    = BuildAnalyzer.summary(
-                components: components, projects: projects, tiers: tiers
-            )
-            error = nil   // clear stale error on successful recompute
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-
-    private func supplierIdForSlug(_ slug: String) -> Int? {
-        suppliers.first(where: { $0.slug == slug })?.id
+        bestListings[component.id]
     }
 }

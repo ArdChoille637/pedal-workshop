@@ -5,120 +5,86 @@
 import Foundation
 import Security
 
-// MARK: – KeychainHelper
-//
-// PURPOSE:
-//   Thin wrapper around the Security framework Keychain API for storing small
-//   secret strings (e.g. API keys).  Prefer this over UserDefaults for any
-//   value that should not appear in a backup or be readable without auth.
-//
-// USAGE:
-//   // Store
-//   KeychainHelper.set("my-secret", forKey: "mouser_api_key")
-//
-//   // Read
-//   let key = KeychainHelper.get("mouser_api_key") ?? ""
-//
-//   // Delete
-//   KeychainHelper.delete("mouser_api_key")
-//
-// SECURITY NOTES:
-//   • Items are stored in the app's own keychain access group (kSecAttrAccessGroupToken).
-//   • `kSecAttrAccessible = kSecAttrAccessibleAfterFirstUnlock` means the item is
-//     available after the device is unlocked once — suitable for API keys used in
-//     background tasks.  Change to `.whenUnlocked` if you want stricter protection.
-//   • No biometric prompt is required; add `kSecAccessControlBiometryAny` to the
-//     attributes if you want Touch ID / Face ID gating on sensitive credentials.
-//
-// TO MIGRATE AN EXISTING UserDefaults KEY TO KEYCHAIN:
-//   Call `KeychainHelper.migrateFromDefaults(key:)` once on app launch.
+/// Stores small secrets, such as API keys, in the login keychain.
+/// "Not stored" is nil or false; every other problem is thrown, so a locked
+/// or refused keychain is never mistaken for a missing key.
+enum KeychainHelper {
 
-public enum KeychainHelper {
-
-    // MARK: – Write
-
-    /// Store or overwrite a string value in the Keychain.
-    /// - Returns: `true` on success.  Silent failure is logged via `assertionFailure`
-    ///   in debug builds so developers notice configuration issues early.
-    @discardableResult
-    public static func set(_ value: String, forKey key: String) -> Bool {
-        guard let data = value.data(using: .utf8) else { return false }
-
-        // Delete any existing item first — SecItemUpdate is fiddlier than delete+add.
-        delete(key)
-
-        let query: [CFString: Any] = [
-            kSecClass:           kSecClassGenericPassword,
-            kSecAttrService:     bundleID,
-            kSecAttrAccount:     key,
-            kSecValueData:       data,
-            // Available after first unlock — good for API keys used in background fetches.
-            // Change to kSecAttrAccessibleWhenUnlocked for stricter security.
-            kSecAttrAccessible:  kSecAttrAccessibleAfterFirstUnlock,
-        ]
-        let status = SecItemAdd(query as CFDictionary, nil)
-        let ok = status == errSecSuccess
-        assert(ok, "Keychain write failed for key '\(key)': OSStatus \(status)")
-        return ok
-    }
-
-    // MARK: – Read
-
-    /// Retrieve a previously stored string, or `nil` if not found.
-    public static func get(_ key: String) -> String? {
-        let query: [CFString: Any] = [
-            kSecClass:            kSecClassGenericPassword,
-            kSecAttrService:      bundleID,
-            kSecAttrAccount:      key,
-            kSecReturnData:       true,
-            kSecMatchLimit:       kSecMatchLimitOne,
-        ]
+    static func read(_ key: String) throws -> String? {
+        var query = item(key)
+        query[kSecReturnData] = true
+        query[kSecMatchLimit] = kSecMatchLimitOne
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess,
-              let data = result as? Data,
-              let string = String(data: data, encoding: .utf8) else {
-            return nil
+        if status == errSecItemNotFound { return nil }
+        try check(status)
+        guard let data = result as? Data, let string = String(data: data, encoding: .utf8) else {
+            throw KeychainError(status: errSecDecode)
         }
         return string
     }
 
-    // MARK: – Delete
-
-    /// Remove a stored item.  No-op if the key doesn't exist.
-    @discardableResult
-    public static func delete(_ key: String) -> Bool {
-        let query: [CFString: Any] = [
-            kSecClass:        kSecClassGenericPassword,
-            kSecAttrService:  bundleID,
-            kSecAttrAccount:  key,
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+    /// Looks for the item without reading the secret, so macOS has no reason
+    /// to ask the user for access.
+    static func exists(_ key: String) throws -> Bool {
+        var query = item(key)
+        query[kSecReturnAttributes] = true
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return false }
+        try check(status)
+        return true
     }
 
-    // MARK: – Migration helper
+    /// Updates in place, so a failed write leaves the old value stored.
+    static func set(_ value: String, forKey key: String) throws {
+        let data = Data(value.utf8)
+        let status = SecItemUpdate(item(key) as CFDictionary, [kSecValueData: data] as CFDictionary)
+        guard status == errSecItemNotFound else { return try check(status) }
+        var new = item(key)
+        new[kSecValueData] = data
+        new[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
+        try check(SecItemAdd(new as CFDictionary, nil))
+    }
 
-    /// One-shot migration: reads a value from UserDefaults, writes it to the
-    /// Keychain, then removes the UserDefaults entry.
-    /// Call this once at app launch for keys that were previously stored in defaults.
-    ///
-    /// Example in WorkshopStore.init():
-    ///   KeychainHelper.migrateFromDefaults(key: "mouser_api_key")
-    public static func migrateFromDefaults(key: String) {
-        guard let existing = UserDefaults.standard.string(forKey: key),
-              !existing.isEmpty,
-              KeychainHelper.get(key) == nil else { return }
-        if set(existing, forKey: key) {
-            UserDefaults.standard.removeObject(forKey: key)
+    static func delete(_ key: String) throws {
+        let status = SecItemDelete(item(key) as CFDictionary)
+        if status != errSecItemNotFound { try check(status) }
+    }
+
+    /// Moves a plain-text value left in UserDefaults by an old version into
+    /// the keychain. A value already in the keychain is newer and wins. The
+    /// old copy stays if the keychain can't be read or written.
+    static func migrateFromDefaults(
+        key: String,
+        defaults: UserDefaults = .standard,
+        exists: (String) throws -> Bool = KeychainHelper.exists,
+        set: (String, String) throws -> Void = { try KeychainHelper.set($0, forKey: $1) }
+    ) {
+        guard let old = defaults.string(forKey: key) else { return }
+        do {
+            if !old.isEmpty, try !exists(key) { try set(old, key) }
+            defaults.removeObject(forKey: key)
+        } catch {
+            // Tried again at the next launch.
         }
     }
 
-    // MARK: – Private
+    private static func item(_ key: String) -> [CFString: Any] {
+        [kSecClass:       kSecClassGenericPassword,
+         kSecAttrService: Bundle.main.bundleIdentifier ?? "com.pedalworkshop",
+         kSecAttrAccount: key]
+    }
 
-    // Use the app's bundle ID as the Keychain service name so items are
-    // scoped to this app and don't clash with other apps' keys.
-    private static var bundleID: String {
-        Bundle.main.bundleIdentifier ?? "com.pedalworkshop"
+    private static func check(_ status: OSStatus) throws {
+        if status != errSecSuccess { throw KeychainError(status: status) }
+    }
+}
+
+struct KeychainError: LocalizedError {
+    let status: OSStatus
+    var errorDescription: String? {
+        let reason = SecCopyErrorMessageString(status, nil) as String? ?? "error \(status)"
+        return "Keychain: \(reason)"
     }
 }

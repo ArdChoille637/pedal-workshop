@@ -2,74 +2,157 @@
 // Copyright (c) 2026 Pedal Workshop Contributors
 // https://github.com/ArdChoille637/pedal-workshop
 
+import AppKit
 import SwiftUI
 import WorkshopCore
 
 @main
 struct MacApp: App {
     @State private var store = WorkshopStore.shared
+    @State private var navigation = AppNavigation()
 
     var body: some Scene {
-        WindowGroup {
+        // One window: the search text and open page are shared state.
+        Window("Pedal Workshop", id: "main") {
             MacContentView()
                 .environment(store)
+                .environment(navigation)
         }
-        .windowStyle(.automatic)
-        .commands {
-            // Lives in the View menu — discoverable, unlike the app-info group.
-            CommandGroup(after: .sidebar) {
-                Divider()
-                Button("Refresh All") {
-                    Task { await WorkshopStore.shared.loadAll() }
-                }
-                .keyboardShortcut("r", modifiers: .command)
-            }
-        }
+        .defaultSize(width: 1100, height: 720)
+        .commands { WorkshopCommands(store: store, navigation: navigation) }
 
-        // Standard macOS Settings scene — enables Cmd+, like every Mac app.
         Settings {
             SettingsView()
                 .environment(store)
-                .frame(width: 480)
+        }
+    }
+}
+
+struct WorkshopCommands: Commands {
+    let store: WorkshopStore
+    let navigation: AppNavigation
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button(navigation.newItem.map { "\($0.title)…" } ?? "New") {
+                unlessSheetIsOpen {
+                    if let item = navigation.newItem { navigation.adding = item } else { NSSound.beep() }
+                }
+            }
+            // Never disabled: the menu updates only when opened, so after a
+            // change of section the shortcut would still be off.
+            .keyboardShortcut("n")
+
+            Button("Scan Barcodes…") {
+                unlessSheetIsOpen {
+                    navigation.open(.inventory)
+                    navigation.adding = .scan
+                }
+            }
+            .keyboardShortcut("k")
+        }
+        CommandGroup(after: .sidebar) {
+            Divider()
+            ForEach(Array(AppSection.allCases.enumerated()), id: \.element) { index, section in
+                Button(section.title) {
+                    unlessSheetIsOpen { navigation.open(section) }
+                }
+                .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")))
+            }
+            Divider()
+            Button("Refresh") { Task { await store.refresh() } }
+                .keyboardShortcut("r")
+        }
+    }
+
+    /// Menu commands stay active behind a sheet. Leaving the page would close
+    /// the sheet and lose what was typed in it.
+    private func unlessSheetIsOpen(_ action: () -> Void) {
+        if NSApp.windows.contains(where: { $0.attachedSheet != nil }) {
+            NSSound.beep()
+        } else {
+            action()
         }
     }
 }
 
 struct MacContentView: View {
-    @State private var selection: String? = "dashboard"
-    @State private var navPath = NavigationPath()
+    @Environment(WorkshopStore.self) private var store
+    @Environment(AppNavigation.self) private var navigation
+    @State private var hasLoaded = false
 
     var body: some View {
         NavigationSplitView {
-            List(selection: $selection) {
-                Label("Dashboard",  systemImage: "square.grid.2x2").tag("dashboard")
-                Label("Inventory",  systemImage: "cube.box").tag("inventory")
-                Label("Projects",   systemImage: "folder").tag("projects")
-                Label("Clients",    systemImage: "person.2").tag("clients")
-                Label("Schematics", systemImage: "doc.text.image").tag("schematics")
-                Label("Suppliers",  systemImage: "truck.box").tag("suppliers")
-                Label("Price Lookup", systemImage: "magnifyingglass.circle").tag("pricelookup")
-                Divider()
-                Label("Settings",   systemImage: "gearshape").tag("settings")
-            }
-            .navigationSplitViewColumnWidth(min: 180, ideal: 200)
-            .listStyle(.sidebar)
+            sidebar
+                .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 280)
         } detail: {
-            NavigationStack(path: $navPath) {
-                switch selection {
-                case "dashboard":  DashboardView()
-                case "inventory":  InventoryView()
-                case "projects":   ProjectsView()
-                case "clients":    ClientsView()
-                case "schematics": SchematicsView()
-                case "suppliers":  SuppliersView()
-                case "pricelookup": PartSearchView()
-                case "settings":   SettingsView()
-                default:           DashboardView()
-                }
+            if hasLoaded {
+                detail
+            } else {
+                ProgressView()
             }
-            .onChange(of: selection) { navPath = NavigationPath() }
         }
         .frame(minWidth: 900, minHeight: 600)
+        .task {
+            await store.loadIfNeeded()
+            hasLoaded = true
+        }
+        .alert("Something Went Wrong", isPresented: hasError, presenting: store.error) { _ in
+            Button("OK") {}
+        } message: {
+            Text($0)
+        }
+    }
+
+    private var sidebar: some View {
+        List(selection: Binding<AppSection?>(
+            get: { navigation.section },
+            set: { if let section = $0, section != navigation.section { navigation.open(section) } }
+        )) {
+            row(.dashboard)
+            Section("Workshop") {
+                row(.inventory)
+                row(.projects)
+                row(.clients)
+                row(.schematics)
+            }
+            Section("Buying") {
+                row(.suppliers)
+                row(.priceLookup)
+            }
+        }
+    }
+
+    private func row(_ section: AppSection) -> some View {
+        Label(section.title, systemImage: section.systemImage)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(.rect)
+            // The list reports only changes; a click on the current section
+            // must also return to its first page.
+            .simultaneousGesture(TapGesture().onEnded { navigation.open(section) })
+            .tag(section)
+    }
+
+    private var detail: some View {
+        @Bindable var navigation = navigation
+        return NavigationStack(path: $navigation.path) {
+            Group {
+                switch navigation.section {
+                case .dashboard:   DashboardView()
+                case .inventory:   InventoryView()
+                case .projects:    ProjectsView()
+                case .clients:     ClientsView()
+                case .schematics:  SchematicsView()
+                case .suppliers:   SuppliersView()
+                case .priceLookup: PartSearchView()
+                }
+            }
+            .navigationDestination(for: Project.self) { ProjectDetailView(project: $0) }
+            .navigationDestination(for: Schematic.self) { SchematicDetailView(schematic: $0) }
+        }
+    }
+
+    private var hasError: Binding<Bool> {
+        Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })
     }
 }

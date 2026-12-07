@@ -5,92 +5,52 @@
 import SwiftUI
 import WorkshopCore
 
-public struct SuppliersView: View {
-    @Environment(WorkshopStore.self) var store
+struct SuppliersView: View {
+    @Environment(WorkshopStore.self) private var store
 
-    public init() {}
-
-    var totalListings: Int { store.supplierListings.count }
-
-    public var body: some View {
+    var body: some View {
+        let savedPrices = Dictionary(grouping: store.supplierListings, by: \.supplierId).mapValues(\.count)
         List(store.suppliers) { supplier in
-            SupplierRow(supplier: supplier,
-                        listings: store.supplierListings.filter { $0.supplierId == supplier.id })
+            SupplierRow(supplier: supplier, savedPrices: savedPrices[supplier.id] ?? 0)
         }
-        .navigationTitle("Suppliers")
-        .refreshable { await store.loadSuppliers() }
-        .task { if store.suppliers.isEmpty { await store.loadSuppliers() } }
-        .safeAreaInset(edge: .bottom) {
-            if totalListings > 0 {
-                HStack {
-                    Image(systemName: "tag.fill").foregroundStyle(.secondary)
-                    Text("\(totalListings) price links across \(store.supplierListings.map(\.supplierId).uniqued().count) suppliers")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                .padding(10)
-                .background(.bar)
+        .overlay {
+            if store.suppliers.isEmpty {
+                ContentUnavailableView("No Suppliers", systemImage: AppSection.suppliers.systemImage)
             }
         }
+        .navigationTitle("Suppliers")
     }
 }
 
-struct SupplierRow: View {
+private struct SupplierRow: View {
     let supplier: Supplier
-    let listings: [SupplierListing]
+    let savedPrices: Int
 
-    var apiTypeColor: Color {
-        supplier.apiType == "api" ? .green : .yellow
-    }
-
-    var lastPolled: String {
-        guard let ts = supplier.lastPolledAt else { return "Never polled" }
-        return "Polled: \(ts.prefix(10))"
-    }
-
-    var cheapest: SupplierListing? {
-        listings.filter(\.inStock).min(by: { $0.price < $1.price })
+    private var priceCount: String {
+        switch savedPrices {
+        case 0:  "No saved prices"
+        case 1:  "1 saved price"
+        default: "\(savedPrices) saved prices"
+        }
     }
 
     var body: some View {
         HStack(spacing: 12) {
-            Circle()
-                .fill(supplier.pollEnabled == 1 ? Color.green : Color.gray)
-                .frame(width: 10, height: 10)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(supplier.name).font(.headline)
-                if let url = supplier.website {
-                    Text(url).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text(supplier.name).fontWeight(.medium)
+                    // The only supplier the app can search.
+                    if supplier.slug == "mouser" { Badge(text: "Price Lookup", systemImage: "magnifyingglass") }
                 }
-                if !listings.isEmpty {
-                    Text("\(listings.count) linked price\(listings.count == 1 ? "" : "s")")
-                        .font(.caption2).foregroundStyle(.tertiary)
-                } else {
-                    Text(lastPolled).font(.caption2).foregroundStyle(.tertiary)
-                }
+                Text(priceCount).font(.callout).foregroundStyle(.secondary)
             }
-
             Spacer()
-
-            VStack(alignment: .trailing, spacing: 4) {
-                Text(supplier.apiType.uppercased())
-                    .font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(apiTypeColor.opacity(0.15))
-                    .foregroundStyle(apiTypeColor)
-                    .clipShape(Capsule())
-
-                if let listing = cheapest {
-                    Text("Best \(String(format: "$%.2f", listing.price))")
-                        .font(.caption2)
-                        .foregroundStyle(.green)
-                }
+            if let url = webURL(from: supplier.website) {
+                Link("Website", destination: url)
+                    .help(url.absoluteString)
+                    .accessibilityLabel("\(supplier.name) website")
             }
         }
         .padding(.vertical, 4)
     }
-}
-
-// Small helper to unique an array of Hashable
-private extension Array where Element: Hashable {
-    func uniqued() -> [Element] { Array(Set(self)) }
 }

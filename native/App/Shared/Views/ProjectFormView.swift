@@ -5,73 +5,61 @@
 import SwiftUI
 import WorkshopCore
 
-private let kEffectTypes = [
-    "overdrive", "distortion", "fuzz", "delay", "reverb",
-    "chorus", "flanger", "phaser", "compressor", "tremolo",
-    "vibrato", "wah", "filter", "boost", "eq", "other"
-]
+struct ProjectFormView: View {
+    @Environment(WorkshopStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
 
-private let kStatuses = [
-    "design", "prototype", "parts_sourcing", "production", "complete", "archived"
-]
-
-public struct ProjectFormView: View {
-    @Environment(WorkshopStore.self) var store
-    @Environment(\.dismiss) var dismiss
-
-    let editing: Project?
+    /// The project being edited, or nil when adding a new one.
+    private let editing: Project?
 
     @State private var form: ProjectForm
     @State private var saving = false
     @State private var errorMessage: String?
 
-    // Add mode
-    public init() {
-        editing = nil
-        _form = State(initialValue: ProjectForm())
-    }
+    private static let effectTypes = [
+        "overdrive", "distortion", "fuzz", "delay", "reverb",
+        "chorus", "flanger", "phaser", "compressor", "tremolo",
+        "vibrato", "wah", "filter", "boost", "eq", "other",
+    ]
+    private static let statuses = [
+        "design", "prototype", "parts_sourcing", "production", "complete", "archived",
+    ]
 
-    // Edit mode
-    public init(editing project: Project) {
+    init(editing project: Project? = nil) {
         editing = project
-        _form = State(initialValue: ProjectForm(from: project))
+        _form = State(initialValue: project.map(ProjectForm.init(from:)) ?? ProjectForm())
     }
 
-    public var body: some View {
+    var body: some View {
         NavigationStack {
             Form {
-                Section("Project") {
-                    TextField("Name", text: $form.name)
-                    Picker("Effect Type", selection: $form.effectType) {
-                        Text("(none)").tag("")
-                        ForEach(kEffectTypes, id: \.self) { et in
-                            Text(et.capitalized).tag(et)
-                        }
+                Section {
+                    TextField("Name", text: $form.name, prompt: Text("Green Overdrive"))
+                    Picker("Effect type", selection: $form.effectType) {
+                        Text("None").tag("")
+                        options(Self.effectTypes, including: form.effectType)
                     }
                     Picker("Status", selection: $form.status) {
-                        ForEach(kStatuses, id: \.self) { s in
-                            Text(s.replacingOccurrences(of: "_", with: " ").capitalized).tag(s)
-                        }
+                        options(Self.statuses, including: form.status)
                     }
                 }
-
                 Section("Description") {
                     TextEditor(text: $form.description)
-                        .frame(minHeight: 80)
+                        .font(.body)
+                        .frame(minHeight: 70)
+                        .accessibilityLabel("Description")
                 }
-
-                Section("Notes") {
+                Section("Design Notes") {
                     TextEditor(text: $form.notes)
-                        .frame(minHeight: 80)
+                        .font(.body)
+                        .frame(minHeight: 100)
+                        .accessibilityLabel("Design notes")
                 }
-
-                if let msg = errorMessage {
-                    Section {
-                        Text(msg).foregroundStyle(.red).font(.caption)
-                    }
+                if let errorMessage {
+                    Section { InlineError(message: errorMessage) }
                 }
             }
-            .navigationTitle(editing == nil ? "Add Project" : "Edit Project")
+            .navigationTitle(editing == nil ? "New Project" : "Edit Project")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -82,30 +70,35 @@ public struct ProjectFormView: View {
                 }
             }
         }
+        .formSheet()
+    }
+
+    /// A data file may use a keyword of its own; it stays selectable.
+    private func options(_ known: [String], including current: String) -> some View {
+        ForEach(current.isEmpty || known.contains(current) ? known : known + [current], id: \.self) {
+            Text(displayName($0)).tag($0)
+        }
     }
 
     private func save() {
         saving = true
-        store.error = nil   // clear stale errors so the check below is ours
         Task {
-            if let existing = editing {
-                var updated = existing
-                updated.name        = form.name
-                updated.effectType  = form.effectType.nilIfEmpty
-                updated.status      = form.status
-                updated.description = form.description.nilIfEmpty
-                updated.notes       = form.notes.nilIfEmpty
-                await store.updateProject(updated)
-            } else {
-                await store.addProject(form)
-            }
-            // Keep the sheet open and show the error instead of silently
-            // discarding the user's input when the save failed.
-            if let err = store.error {
-                errorMessage = err
-                saving = false
-            } else {
+            do {
+                if let editing {
+                    var updated = store.projects.first { $0.id == editing.id } ?? editing
+                    updated.name        = form.name
+                    updated.effectType  = form.effectType.nilIfEmpty
+                    updated.status      = form.status
+                    updated.description = form.description.nilIfEmpty
+                    updated.notes       = form.notes.nilIfEmpty
+                    try await store.updateProject(updated)
+                } else {
+                    try await store.addProject(form)
+                }
                 dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+                saving = false
             }
         }
     }

@@ -2,75 +2,86 @@
 // Copyright (c) 2026 Pedal Workshop Contributors
 // https://github.com/ArdChoille637/pedal-workshop
 
+import AppKit
 import SwiftUI
 import WorkshopCore
-#if os(macOS)
-import AppKit
-#endif
 
 struct SettingsView: View {
-    @Environment(WorkshopStore.self) var store
+    @Environment(WorkshopStore.self) private var store
 
-    @State private var mouserKey: String = ""
+    @State private var key = ""
+    @State private var storedKey = ""
     @State private var saved = false
+    @State private var errorMessage: String?
+    @State private var confirmingRemoval = false
 
-    private var dataFolder: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("PedalWorkshop", isDirectory: true)
-    }
+    private var trimmedKey: String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         Form {
             Section {
+                SecureField("Mouser API key", text: $key)
                 HStack {
-                    SecureField("Mouser API Key", text: $mouserKey)
-                    Link("Get key →", destination: URL(string: "https://www.mouser.com/api-hub/")!)
-                        .font(.caption)
-                }
-                Text("Register free at mouser.com/api-hub. Required for Mouser price lookups; Mammoth Electronics works without a key.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } header: {
-                Text("Supplier API Keys")
-            }
-
-            Section {
-                #if os(macOS)
-                Button {
-                    NSWorkspace.shared.activateFileViewerSelecting([dataFolder])
-                } label: {
-                    Label("Reveal Data Folder in Finder", systemImage: "folder")
-                }
-                Text("Inventory, projects, and BOMs live here as plain JSON — easy to back up or edit.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                #endif
-            } header: {
-                Text("Library & Data")
-            }
-
-            Section {
-                HStack {
+                    Link("Get a free key", destination: URL(string: "https://www.mouser.com/api-hub/")!)
                     Spacer()
-                    Button("Save") {
-                        store.mouserAPIKey = mouserKey
-                        saved = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { saved = false }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(mouserKey == store.mouserAPIKey)
-
-                    if saved {
-                        Label("Saved", systemImage: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                            .font(.caption)
-                            .transition(.opacity)
+                    if saved { StockLabel(text: "Saved", level: .enough) }
+                    if trimmedKey.isEmpty && !storedKey.isEmpty {
+                        Button("Remove Key…", role: .destructive) { confirmingRemoval = true }
+                    } else {
+                        Button("Save") { save() }
+                            .disabled(trimmedKey == storedKey)
                     }
                 }
+                if let errorMessage { InlineError(message: errorMessage) }
+            } header: {
+                Text("Price Lookup")
+            } footer: {
+                Text("Required for price lookups. The key is kept in your keychain.")
+            }
+
+            Section {
+                LabeledContent("Data folder") {
+                    Button("Show in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([store.dataDirectory])
+                    }
+                }
+            } header: {
+                Text("Data")
+            } footer: {
+                Text("Your inventory, projects and clients are plain JSON files. Copy this folder to back them up.")
             }
         }
         .formStyle(.grouped)
-        .navigationTitle("Settings")
-        .onAppear { mouserKey = store.mouserAPIKey }
+        .frame(width: 480)
+        .fixedSize(horizontal: false, vertical: true)
+        .onAppear(perform: load)
+        .onChange(of: key) { if trimmedKey != storedKey { saved = false } }
+        .confirmationDialog("Remove the Mouser key?", isPresented: $confirmingRemoval) {
+            Button("Remove Key", role: .destructive) { save() }
+        } message: {
+            Text("Price lookups stop working until you add a key again.")
+        }
+    }
+
+    private func load() {
+        do {
+            storedKey = try store.mouserAPIKey() ?? ""
+            key = storedKey
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func save() {
+        do {
+            try store.setMouserAPIKey(trimmedKey)
+            storedKey = trimmedKey
+            key = storedKey
+            saved = !storedKey.isEmpty
+            errorMessage = nil
+        } catch {
+            saved = false
+            errorMessage = error.localizedDescription
+        }
     }
 }

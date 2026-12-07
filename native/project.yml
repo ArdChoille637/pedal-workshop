@@ -41,6 +41,3 @@ targets:
       properties:
         CFBundleName: Pedal Workshop
         CFBundleDisplayName: Pedal Workshop
-        NSAppTransportSecurity:
-          NSAllowsLocalNetworking: true
-          NSAllowsArbitraryLoads: true

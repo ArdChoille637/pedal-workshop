@@ -26,16 +26,6 @@ public struct DashboardSummary: Codable, Sendable {
     }
 }
 
-public struct CheapestSource: Codable, Sendable {
-    public let supplier: String
-    public let price: Double?
-    public let inStock: Bool?
-    enum CodingKeys: String, CodingKey {
-        case supplier, price
-        case inStock = "in_stock"
-    }
-}
-
 public struct MissingPart: Codable, Identifiable, Sendable {
     public var id: Int { bomItemId }
     public let bomItemId: Int
@@ -43,11 +33,9 @@ public struct MissingPart: Codable, Identifiable, Sendable {
     public let category: String
     public let value: String
     public let shortfall: Int
-    public let cheapestSource: CheapestSource?
     enum CodingKeys: String, CodingKey {
         case reference, category, value, shortfall
         case bomItemId      = "bom_item_id"
-        case cheapestSource = "cheapest_source"
     }
 }
 
@@ -60,7 +48,6 @@ public struct ProjectBuildStatus: Codable, Identifiable, Sendable {
     public let bomCount: Int
     public let missingCount: Int
     public let missingParts: [MissingPart]
-    public let estimatedCost: Double?
     enum CodingKeys: String, CodingKey {
         case status
         case projectId    = "project_id"
@@ -69,7 +56,6 @@ public struct ProjectBuildStatus: Codable, Identifiable, Sendable {
         case bomCount     = "bom_count"
         case missingCount = "missing_count"
         case missingParts = "missing_parts"
-        case estimatedCost = "estimated_cost"
     }
 }
 

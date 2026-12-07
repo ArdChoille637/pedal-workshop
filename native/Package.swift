@@ -13,6 +13,7 @@ let package = Package(
         .target(
             name: "WorkshopCore",
             path: "Sources/WorkshopCore",
+            exclude: ["Resources/README.md"],
             resources: [
                 .process("Resources/components.json"),
                 .process("Resources/suppliers.json"),

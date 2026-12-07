@@ -5,306 +5,217 @@
 import SwiftUI
 import WorkshopCore
 
-// MARK: – Price Lookup sheet
-
+/// Finds prices for one inventory part and saves them.
 struct PriceLookupView: View {
-    @Environment(WorkshopStore.self) var store
-    @Environment(\.dismiss) var dismiss
+    @Environment(WorkshopStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
 
-    let component: Component
+    private let component: Component
 
-    @State private var query: String
-    @State private var results:   [SupplierSearchResult] = []
-    @State private var isLoading  = false
-    @State private var errorMsg:  String?
-    @State private var savedIds:  Set<String> = []   // result IDs already saved
+    @State private var search: PartSearch
+    @State private var deleting: SupplierListing?
+    @State private var errorMessage: String?
 
     init(component: Component) {
         self.component = component
-        // Pre-build query: value + category (e.g. "10k resistor")
-        _query = State(initialValue: "\(component.value) \(component.category)")
+        _search = State(initialValue: PartSearch(query: component.priceSearchQuery))
     }
-
-    var savedListings: [SupplierListing] { store.listingsFor(component) }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                searchBar
+                PartSearchBar(search: search)
+                if let errorMessage {
+                    InlineError(message: errorMessage)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding([.horizontal, .bottom], 12)
+                }
                 Divider()
-                content
+                HStack(spacing: 0) {
+                    resultsPanel
+                    Divider()
+                    savedPanel.frame(width: 260)
+                }
             }
-            .navigationTitle("Find Prices — \(component.value)")
+            .navigationTitle("Prices for \(component.displayValue)")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
                 }
             }
         }
-        .frame(minWidth: 640, minHeight: 520)
-        .task { await runSearch() }
-    }
-
-    // MARK: – Search bar
-
-    private var searchBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("Search query…", text: $query)
-                .textFieldStyle(.plain)
-                .onSubmit { Task { await runSearch() } }
-            if isLoading {
-                ProgressView().scaleEffect(0.7)
-            } else {
-                Button("Search") { Task { await runSearch() } }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(query.trimmingCharacters(in: .whitespaces).isEmpty)
+        .frame(width: 780, height: 540)
+        .onAppear { search.start(in: store) }
+        .onDisappear { search.cancel() }
+        .confirmationDialog(
+            "Remove the saved price for “\(deleting?.sku ?? "")”?",
+            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+            titleVisibility: .visible,
+            presenting: deleting
+        ) { listing in
+            Button("Remove", role: .destructive) {
+                perform { try await store.deleteSupplierListing(listing) }
             }
         }
-        .padding(12)
-        .background(.background.secondary)
     }
 
-    // MARK: – Content
-
-    @ViewBuilder
-    private var content: some View {
-        if let err = errorMsg {
-            Text(err).foregroundStyle(.red).font(.caption).padding()
-        }
-
-        // Distinguish "no results" from "a supplier's search failed".
-        if !store.supplierSearchNotices.isEmpty {
-            Label(store.supplierSearchNotices.joined(separator: " · "),
-                  systemImage: "exclamationmark.triangle")
-                .font(.caption)
-                .foregroundStyle(.orange)
-                .padding(.horizontal, 12)
-                .padding(.top, 4)
-        }
-
-        HSplitView {
-            // Left: search results
-            resultsPanel
-
-            // Right: saved listings for this component
-            savedPanel
-        }
+    private func header(_ title: String) -> some View {
+        Text(title)
+            .font(.headline)
+            .accessibilityAddTraits(.isHeader)
+            .padding(12)
     }
-
-    // MARK: – Results panel
 
     private var resultsPanel: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("SEARCH RESULTS")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 12)
-                .padding(.top, 10)
-                .padding(.bottom, 6)
-
-            if results.isEmpty && !isLoading {
-                VStack(spacing: 8) {
-                    Image(systemName: "cart.badge.questionmark")
-                        .font(.title2).foregroundStyle(.secondary)
-                    Text("No results")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                    Text("Try a different search term")
-                        .font(.caption).foregroundStyle(.tertiary)
+            header("Search Results")
+            PartSearchResults(search: search) { result in
+                PriceResultRow(result: result, saved: savedListing(for: result)) {
+                    perform { try await store.saveSupplierListing(result, for: component) }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(results) { result in
-                    PriceResultRow(result: result,
-                                   isSaved: savedIds.contains(result.id),
-                                   onSave: { Task { await save(result) } })
-                }
-                .listStyle(.inset)
             }
         }
-        .frame(minWidth: 360)
     }
-
-    // MARK: – Saved panel
 
     private var savedPanel: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let listings = store.listingsFor(component)
+        return VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("LINKED PRICES")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                header("Saved Prices")
                 Spacer()
-                if let cheap = store.cheapestListing(for: component) {
-                    Text("Best: \(String(format: "$%.2f", cheap.price))")
-                        .font(.caption2)
-                        .foregroundStyle(.green)
+                if let best = store.cheapestListing(for: component) {
+                    Text("Best \(Money.format(best.price, currency: best.currency))")
+                        .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                        .help("Cheapest price in stock for a single piece")
+                        .padding(.trailing, 12)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 10)
-            .padding(.bottom, 6)
-
-            if savedListings.isEmpty {
-                Text("Save a result to link it here.")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 12)
-                    .frame(maxHeight: .infinity)
+            if listings.isEmpty {
+                ContentUnavailableView("No Saved Prices", systemImage: "tag",
+                    description: Text("Save a search result to use its price in shopping lists."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(savedListings) { listing in
-                    SavedListingRow(listing: listing, suppliers: store.suppliers) {
-                        Task { await store.deleteSupplierListing(listing) }
-                    }
+                List(listings) { listing in
+                    SavedListingRow(
+                        listing: listing,
+                        supplierName: store.suppliers.first { $0.id == listing.supplierId }?.name ?? "Unknown supplier"
+                    ) { deleting = listing }
                 }
-                .listStyle(.inset)
             }
         }
-        .frame(width: 240)
-        .background(.background.secondary)
     }
 
-    // MARK: – Actions
+    private func savedListing(for result: SupplierSearchResult) -> SupplierListing? {
+        guard let supplier = store.suppliers.first(where: { $0.slug == result.supplierSlug }) else { return nil }
+        return store.listingsFor(component).first { $0.supplierId == supplier.id && $0.sku == result.sku }
+    }
 
-    private func runSearch() async {
-        guard !query.trimmingCharacters(in: .whitespaces).isEmpty else { return }
-        isLoading = true
-        errorMsg  = nil
-        results   = await store.searchSuppliers(query: query)
-        isLoading = false
-        if results.isEmpty {
-            errorMsg = store.mouserAPIKey.isEmpty
-                ? "Add a Mouser API key in Settings to search (free at mouser.com/api-hub)."
-                : "No results from Mouser. Try a different query."
+    /// The main window's alert can't appear over this sheet.
+    private func perform(_ work: @escaping @MainActor () async throws -> Void) {
+        errorMessage = nil
+        Task {
+            do { try await work() } catch { errorMessage = error.localizedDescription }
         }
-    }
-
-    private func save(_ result: SupplierSearchResult) async {
-        await store.saveSupplierListing(result, for: component)
-        savedIds.insert(result.id)
     }
 }
 
-// MARK: – Price result row
+// MARK: – Rows
 
 struct PriceResultRow: View {
-    let result:  SupplierSearchResult
-    let isSaved: Bool
-    /// When nil, the "link to component" button is hidden (standalone search).
-    var onSave:  (() -> Void)? = nil
+    let result: SupplierSearchResult
+    /// The price already saved for this result, if any.
+    var saved: SupplierListing?
+    /// Nil hides the save button.
+    var onSave: (() -> Void)?
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
+                Text(result.title).lineLimit(2)
                 HStack(spacing: 6) {
-                    Text(result.supplierName)
-                        .font(.system(size: 9, weight: .bold))
-                        .padding(.horizontal, 4).padding(.vertical, 2)
-                        .background(supplierColor.opacity(0.12))
-                        .foregroundStyle(supplierColor)
-                        .clipShape(RoundedRectangle(cornerRadius: 3))
-                    Text(result.sku)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                    Badge(text: result.supplierName)
+                    Text(result.sku).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                 }
-                Text(result.title)
-                    .font(.caption)
-                    .lineLimit(2)
             }
-
             Spacer()
-
-            VStack(alignment: .trailing, spacing: 4) {
-                Text(result.priceString)
-                    .font(.system(size: 15, weight: .semibold, design: .monospaced))
-
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(result.inStock ? Color.green : Color.red)
-                        .frame(width: 6, height: 6)
-                    Text(result.inStock ? "In stock" : "Out of stock")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(result.priceString).fontWeight(.semibold).monospacedDigit()
+                if result.minQuantity > 1 {
+                    Text("Minimum \(result.minQuantity)").font(.callout).foregroundStyle(.secondary)
                 }
+                StockLabel(text: result.inStock ? "In stock" : "Out of stock",
+                           level: result.inStock ? .enough : .none)
             }
-
-            HStack(spacing: 6) {
-                if let url = result.url {
-                    Link(destination: url) {
-                        Image(systemName: "safari")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Open in browser")
-                }
-                if let onSave {
-                    Button(action: onSave) {
-                        Image(systemName: isSaved ? "checkmark.circle.fill" : "plus.circle")
-                            .foregroundStyle(isSaved ? .green : .blue)
-                    }
-                    .buttonStyle(.borderless)
-                    .help(isSaved ? "Already saved" : "Link to component")
-                    .disabled(isSaved)
-                }
+            HStack(spacing: 8) {
+                if let url = result.url { BrowserLink(url: url) }
+                if let onSave, result.price != nil { saveButton(onSave) }
             }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 4)
     }
 
-    private var supplierColor: Color {
-        switch result.supplierSlug {
-        case "tayda":   return .orange
-        case "mammoth": return .purple
-        case "lms":     return .pink
-        case "mouser":  return .blue
-        default:        return .gray
+    private func saveButton(_ action: @escaping () -> Void) -> some View {
+        let (title, symbol) = if saved == nil {
+            ("Save Price", "plus.circle")
+        } else if isCurrent {
+            ("Price Saved", "checkmark.circle.fill")
+        } else {
+            ("Update Saved Price", "arrow.clockwise.circle")
         }
+        return Button(title, systemImage: symbol, action: action)
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .help(title)
+            .disabled(isCurrent)
+    }
+
+    private var isCurrent: Bool {
+        guard let saved else { return false }
+        return saved.price == result.price && saved.currency == result.currency
+            && saved.inStock == result.inStock && (saved.minQuantity ?? 1) == result.minQuantity
     }
 }
 
-// MARK: – Saved listing row
-
-struct SavedListingRow: View {
-    let listing:   SupplierListing
-    let suppliers: [Supplier]
-    let onDelete:  () -> Void
-
-    var supplierName: String {
-        suppliers.first(where: { $0.id == listing.supplierId })?.name ?? "Unknown"
-    }
+private struct SavedListingRow: View {
+    let listing: SupplierListing
+    let supplierName: String
+    let onDelete: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(supplierName)
-                    .font(.caption2).foregroundStyle(.secondary)
-                Text(listing.sku)
-                    .font(.system(.caption, design: .monospaced))
-                    .lineLimit(1)
+                Text(listing.sku).lineLimit(1).help(listing.title)
+                Text(supplierName).font(.callout).foregroundStyle(.secondary)
             }
-
             Spacer()
-
             VStack(alignment: .trailing, spacing: 3) {
-                Text(String(format: "$%.2f", listing.price))
-                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                Circle()
-                    .fill(listing.inStock ? Color.green : Color.red)
-                    .frame(width: 6, height: 6)
+                // Older versions stored a missing price as 0.
+                Text(listing.price > 0 ? Money.format(listing.price, currency: listing.currency) : "No price")
+                    .fontWeight(.semibold).monospacedDigit()
+                if let minimum = listing.minQuantity, minimum > 1 {
+                    Text("Minimum \(minimum)").font(.callout).foregroundStyle(.secondary)
+                }
             }
-
-            HStack(spacing: 4) {
-                if let urlStr = listing.url, let url = URL(string: urlStr) {
-                    Link(destination: url) {
-                        Image(systemName: "safari")
-                    }
-                    .buttonStyle(.borderless)
-                }
-                Button(role: .destructive, action: onDelete) {
-                    Image(systemName: "minus.circle")
-                }
+            Image(systemName: listing.inStock ? "checkmark.circle.fill" : "xmark.circle")
+                .foregroundStyle(listing.inStock ? .green : .secondary)
+                .help(listing.inStock ? "In stock when saved" : "Out of stock when saved")
+                .accessibilityLabel(listing.inStock ? "In stock when saved" : "Out of stock when saved")
+            if let url = listing.webURL { BrowserLink(url: url) }
+            Button("Remove Saved Price", systemImage: "trash", role: .destructive, action: onDelete)
+                .labelStyle(.iconOnly)
                 .buttonStyle(.borderless)
-            }
+                .help("Remove this saved price")
         }
         .padding(.vertical, 2)
+    }
+}
+
+private struct BrowserLink: View {
+    let url: URL
+
+    var body: some View {
+        Link(destination: url) { Label("Open in Browser", systemImage: "safari") }
+            .labelStyle(.iconOnly)
+            .help("Open in browser")
     }
 }

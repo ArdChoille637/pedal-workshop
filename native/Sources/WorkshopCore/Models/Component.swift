@@ -34,12 +34,3 @@ public struct Component: Codable, Identifiable, Hashable, Sendable {
 
     public var isLowStock: Bool { minQuantity > 0 && quantity < minQuantity }
 }
-
-public struct QuantityAdjust: Codable, Sendable {
-    public let delta: Int
-    public let reason: String
-    public let note: String?
-    public init(delta: Int, reason: String = "adjustment", note: String? = nil) {
-        self.delta = delta; self.reason = reason; self.note = note
-    }
-}

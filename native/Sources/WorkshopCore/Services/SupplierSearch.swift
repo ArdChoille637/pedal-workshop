@@ -4,356 +4,34 @@
 
 import Foundation
 
-// MARK: - SupplierSearchResult
+// MARK: - Results
 
-/// A single product listing returned by any supplier adapter.
-///
-/// The `id` field is stable within a session but should not be persisted across
-/// app launches — its format is `"{supplierSlug}-{productId}-{variantId}"` and
-/// supplier APIs may renumber products.
+/// A single product returned by a supplier search.
 public struct SupplierSearchResult: Identifiable, Sendable {
-    /// Stable composite identifier: `"{supplierSlug}-{productId}-{variantId}"`.
+    /// `"{supplierSlug}-{sku}"`
     public let id: String
-    /// Short machine-readable supplier identifier (e.g. `"tayda"`, `"mouser"`).
+    /// Matches ``Supplier/slug`` (e.g. `"mouser"`).
     public let supplierSlug: String
-    /// Human-readable supplier display name (e.g. `"Tayda Electronics"`).
     public let supplierName: String
-    /// Supplier's own stock-keeping unit number.
     public let sku: String
-    /// Product or component description from the supplier catalogue.
     public let title: String
-    /// Unit price in the currency indicated by ``currency``.
-    public let price: Double
-    /// ISO 4217 currency code, typically `"USD"`.
+    /// Unit price when buying ``minQuantity``, or nil when the supplier gives none.
+    public let price: Double?
+    /// ISO 4217 code of ``price``.
     public let currency: String
-    /// `true` if the supplier reports this SKU as available to order.
+    /// Smallest quantity sold at ``price``; above 1 for parts sold only by the reel.
+    public let minQuantity: Int
     public let inStock: Bool
-    /// On-hand quantity at the supplier, if reported. `nil` when not available.
     public let stockQty: Int?
-    /// Deep-link to the product page on the supplier's website.
     public let url: URL?
 
-    /// Price formatted as a US-dollar string (e.g. `"$0.09"`).
     public var priceString: String {
-        String(format: "$%.2f", price)
+        price.map { Money.format($0, currency: currency) } ?? "No price"
     }
 }
 
-// MARK: - ShopifySearcher
-
-/// Searches a single Shopify-powered supplier store via its public `/products.json` endpoint.
-///
-/// Any Shopify storefront exposes this endpoint without authentication, making it a
-/// convenient lightweight search target. The adapter fetches up to 8 results per query
-/// and returns one ``SupplierSearchResult`` per product (using the first variant's price).
-///
-/// ## Usage
-/// ```swift
-/// let tayda = ShopifySearcher(slug: "tayda", name: "Tayda Electronics",
-///                             baseURL: "https://www.taydaelectronics.com")
-/// let results = try await tayda.search(query: "10k resistor")
-/// ```
-///
-/// ## Timeout
-/// All requests use a 15-second timeout. Requests that exceed this are cancelled and
-/// the caller receives an empty array (when called via ``SupplierSearchService/searchAll(query:mouserKey:)``).
-///
-/// # TO ADD A NEW SHOPIFY SUPPLIER:
-/// 1. Add a new stored property to ``SupplierSearchService``:
-///    ```swift
-///    public let myStore = ShopifySearcher(
-///        slug:    "mystore",
-///        name:    "My Store Name",
-///        baseURL: "https://www.mystoreurl.com"   // no trailing slash
-///    )
-///    ```
-/// 2. Add the new searcher to the `async let` block inside
-///    ``SupplierSearchService/searchAll(query:mouserKey:)``:
-///    ```swift
-///    async let myStoreR = (try? await myStore.search(query: query)) ?? []
-///    ```
-/// 3. Include it in the `await` aggregation line:
-///    ```swift
-///    let all = await taydaR + mammothR + lmsR + myStoreR + mouserR
-///    ```
-/// That's it — no other changes required.
-public actor ShopifySearcher: Sendable {
-    /// Machine-readable identifier used in ``SupplierSearchResult/supplierSlug``.
-    public let slug: String
-    /// Display name used in ``SupplierSearchResult/supplierName``.
-    public let name: String
-
-    private let baseURL: String
-
-    /// Shared session configured with a 15-second timeout.
-    private let session: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest  = 15
-        config.timeoutIntervalForResource = 15
-        return URLSession(configuration: config)
-    }()
-
-    /// Creates a searcher for a Shopify-powered store.
-    ///
-    /// - Parameters:
-    ///   - slug: Short, lowercase, URL-safe identifier (e.g. `"tayda"`).
-    ///   - name: Human-readable name shown in search results.
-    ///   - baseURL: Store root URL **without** a trailing slash
-    ///     (e.g. `"https://www.taydaelectronics.com"`).
-    public init(slug: String, name: String, baseURL: String) {
-        self.slug    = slug
-        self.name    = name
-        self.baseURL = baseURL
-    }
-
-    /// Performs a keyword search against the store's predictive-search endpoint
-    /// (`/search/suggest.json`). This is the endpoint Shopify actually searches
-    /// with — the previously-used `/products.json?q=` ignores `q` entirely (it
-    /// only supports paging), so results looked random or empty.
-    ///
-    /// - Parameter query: Free-text search string (e.g. `"10k resistor"`).
-    /// - Returns: Up to 8 results, one per matching product.
-    /// - Throws: ``SupplierSearchError/httpStatus(supplier:code:)`` on non-200
-    ///   responses so ``SupplierSearchService/searchAll(query:mouserKey:)`` can
-    ///   report per-supplier failures instead of rendering them as "no results".
-    public func search(query: String) async throws -> [SupplierSearchResult] {
-        guard
-            let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-            let url = URL(string: "\(baseURL)/search/suggest.json?q=\(encoded)&resources[type]=product&resources[limit]=8")
-        else {
-            return []
-        }
-
-        let (data, response) = try await session.data(from: url)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-        guard status == 200 else {
-            throw SupplierSearchError.httpStatus(supplier: name, code: status)
-        }
-
-        let decoded = try JSONDecoder().decode(ShopifySuggestResponse.self, from: data)
-
-        return decoded.resources.results.products.compactMap { product -> SupplierSearchResult? in
-            guard let priceVal = Double(product.price) else { return nil }
-            // Suggest returns a relative product URL, often with tracking params.
-            let path = product.url.components(separatedBy: "?").first ?? product.url
-            return SupplierSearchResult(
-                id:           "\(slug)-\(product.id)",
-                supplierSlug: slug,
-                supplierName: name,
-                sku:          path.components(separatedBy: "/").last ?? String(product.id),
-                title:        product.title,
-                price:        priceVal,
-                currency:     "USD",
-                inStock:      product.available,
-                stockQty:     nil,
-                url:          URL(string: "\(baseURL)\(path)")
-            )
-        }
-    }
-}
-
-/// Error carrying enough context for per-supplier failure reporting.
-public enum SupplierSearchError: Error, Sendable {
-    case httpStatus(supplier: String, code: Int)
-}
-
-// MARK: - MouserSearcher
-
-/// Searches Mouser Electronics via the Mouser Search API v1.
-///
-/// Requires a valid API key obtainable from [mouser.com/api-hub](https://www.mouser.com/api-hub/).
-/// If the key is empty the search is silently skipped and an empty array is returned.
-///
-/// ## Timeout
-/// All requests use a 15-second timeout. Requests that exceed this are cancelled and
-/// the caller receives an empty array when called via
-/// ``SupplierSearchService/searchAll(query:mouserKey:)``.
-///
-/// ## Pricing
-/// Mouser returns a list of price breaks. This adapter selects the Qty-1 unit price;
-/// if no Qty-1 break exists it falls back to the first listed break.
-///
-/// # TO ADD A NON-SHOPIFY SUPPLIER:
-/// 1. Create a new `actor` in this file that conforms to no specific protocol but exposes:
-///    ```swift
-///    public func search(query: String, /* any extra auth params */) async throws -> [SupplierSearchResult]
-///    ```
-/// 2. Use a private `URLSession` with a 15-second timeout (copy the lazy-var pattern
-///    from ``ShopifySearcher`` or ``MouserSearcher``).
-/// 3. Parse the response using a private `Decodable` struct — avoid raw
-///    `JSONSerialization` for maintainability.
-/// 4. Add a stored property and an `async let` branch inside
-///    ``SupplierSearchService/searchAll(query:mouserKey:)`` following the same pattern
-///    as the existing suppliers.
-/// 5. If the supplier requires authentication, thread the credential through
-///    `searchAll` (add a parameter or store the key as a property on
-///    ``SupplierSearchService``).
-public actor MouserSearcher: Sendable {
-    /// Shared session configured with a 15-second timeout.
-    private let session: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest  = 15
-        config.timeoutIntervalForResource = 15
-        return URLSession(configuration: config)
-    }()
-
-    /// Creates a Mouser searcher. No configuration is required at init time;
-    /// the API key is passed per-request.
-    public init() {}
-
-    /// Performs a keyword search against the Mouser Search API.
-    ///
-    /// - Parameters:
-    ///   - query: Free-text search string (e.g. `"NE5532 op-amp"`).
-    ///   - apiKey: Mouser API key. Pass an empty string to skip the search entirely.
-    /// - Returns: Up to 8 results sorted by the order Mouser returns them.
-    ///   Returns an empty array when the key is empty, on HTTP errors, or on timeout.
-    /// - Throws: Rethrows URL loading and JSON decoding errors.
-    public func search(query: String, apiKey: String) async throws -> [SupplierSearchResult] {
-        guard !apiKey.isEmpty,
-              let url = URL(string: "https://api.mouser.com/api/v1/search/keyword?apiKey=\(apiKey)")
-        else {
-            return []
-        }
-
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.timeoutInterval = 15   // Belt-and-braces: also set on the request itself.
-
-        // Build the POST body as a Mouser v1 keyword-search payload.
-        let body = MouserSearchRequest(
-            SearchByKeywordRequest: .init(
-                keyword:                    query,
-                records:                    8,
-                startingRecord:             0,
-                searchOptions:              "string",
-                searchWithYourSignUpLanguage: "false"
-            )
-        )
-        req.httpBody = try JSONEncoder().encode(body)
-
-        let (data, response) = try await session.data(for: req)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return [] }
-
-        let mouserResponse = try JSONDecoder().decode(MouserResponse.self, from: data)
-
-        return mouserResponse.SearchResults.Parts.compactMap { part -> SupplierSearchResult? in
-            guard !part.ManufacturerPartNumber.isEmpty,
-                  !part.MouserPartNumber.isEmpty
-            else { return nil }
-
-            let avail   = part.AvailabilityInStock.flatMap(Int.init) ?? 0
-            let inStock = avail > 0
-
-            // Select the Qty-1 unit price; fall back to the first price break.
-            let price: Double = {
-                if let qty1 = part.PriceBreaks.first(where: { $0.Quantity == 1 }) {
-                    return qty1.parsedPrice
-                }
-                return part.PriceBreaks.first?.parsedPrice ?? 0
-            }()
-
-            let encodedPN = part.MouserPartNumber
-                .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ""
-            let productURL = URL(string: "https://www.mouser.com/ProductDetail/\(encodedPN)")
-
-            return SupplierSearchResult(
-                id:           "mouser-\(part.MouserPartNumber)",
-                supplierSlug: "mouser",
-                supplierName: "Mouser Electronics",
-                sku:          part.MouserPartNumber,
-                title:        part.Description ?? part.ManufacturerPartNumber,
-                price:        price,
-                currency:     "USD",
-                inStock:      inStock,
-                stockQty:     avail,
-                url:          productURL
-            )
-        }
-    }
-}
-
-// MARK: - SupplierSearchService
-
-/// Aggregates all configured supplier searchers and runs them in parallel.
-///
-/// Access the singleton via ``SupplierSearchService/shared``.
-///
-/// ```swift
-/// let results = await SupplierSearchService.shared
-///     .searchAll(query: "10k resistor", mouserKey: UserDefaults.standard.string(forKey: "mouserKey") ?? "")
-/// ```
-///
-/// # TO ADD A NEW SHOPIFY SUPPLIER:
-/// See the detailed instructions on ``ShopifySearcher``.
-///
-/// # TO ADD A NON-SHOPIFY SUPPLIER:
-/// See the detailed instructions on ``MouserSearcher``.
-public actor SupplierSearchService: Sendable {
-    /// Shared singleton. All supplier sub-actors are initialised once here.
-    public static let shared = SupplierSearchService()
-
-    // ── Shopify stores (retired from live search — see note) ─────────────────────
-    /// Mammoth Electronics. **Not currently searched.** As of 2026-07 Mammoth puts
-    /// its public Shopify endpoints (`/search/suggest.json` and `/products.json`)
-    /// behind bot protection that drops non-browser connections — keyword search
-    /// returns nothing. That's the same reason Tayda (Cloudflare 403) and Love My
-    /// Switches (BigCommerce 404) were retired. All three remain in suppliers.json
-    /// for manually-entered listings; `searchAll` queries Mouser only. This searcher
-    /// is kept so search can be re-enabled if a store restores public API access.
-    public let mammoth = ShopifySearcher(
-        slug:    "mammoth",
-        name:    "Mammoth Electronics",
-        baseURL: "https://www.mammothelectronics.com"
-    )
-
-    // ── Non-Shopify suppliers ─────────────────────────────────────────────────────
-    /// Mouser Electronics — broad catalogue; requires API key.
-    public let mouser  = MouserSearcher()
-
-    private init() {}
-
-    /// Searches all enabled suppliers concurrently.
-    ///
-    /// Per-supplier failures (network errors, timeouts, non-200 responses) no
-    /// longer vanish silently: they are collected into
-    /// ``SupplierSearchOutcome/failures`` so the UI can distinguish "no results"
-    /// from "the supplier search failed".
-    ///
-    /// - Parameters:
-    ///   - query: Free-text search string forwarded to every supplier.
-    ///   - mouserKey: Mouser API key. Pass an empty string to skip Mouser entirely
-    ///     (useful when the user has not configured a key).
-    /// - Returns: Results from all suppliers sorted ascending by unit price,
-    ///   plus human-readable failure notes for any supplier that errored.
-    public func searchAll(query: String, mouserKey: String) async -> SupplierSearchOutcome {
-        // Mouser is the only supplier with a stable programmatic search API. The
-        // Shopify stores (Tayda, Love My Switches, and — as of 2026-07 — Mammoth)
-        // all block their public /products.json + /search/suggest.json endpoints
-        // behind bot protection that drops non-browser clients, so they can't be
-        // searched reliably. Re-add a store here if it restores public access.
-        guard !mouserKey.isEmpty else {
-            return SupplierSearchOutcome(results: [], failures: [])
-        }
-        do {
-            let r = try await mouser.search(query: query, apiKey: mouserKey)
-            return SupplierSearchOutcome(results: r.sorted { $0.price < $1.price }, failures: [])
-        } catch {
-            return SupplierSearchOutcome(results: [], failures: ["Mouser: \(Self.describe(error))"])
-        }
-    }
-
-    private static func describe(_ error: Error) -> String {
-        if case SupplierSearchError.httpStatus(_, let code) = error {
-            return "HTTP \(code)"
-        }
-        return (error as? URLError)?.localizedDescription ?? error.localizedDescription
-    }
-}
-
-/// Results + per-supplier failure notes from a ``SupplierSearchService/searchAll(query:mouserKey:)`` run.
+/// Results plus a readable note for each supplier that failed, so the UI can
+/// tell "no results" from "the search failed".
 public struct SupplierSearchOutcome: Sendable {
     public let results: [SupplierSearchResult]
     public let failures: [String]
@@ -363,79 +41,180 @@ public struct SupplierSearchOutcome: Sendable {
     }
 }
 
-// MARK: - Shopify JSON response models (private)
+enum SupplierSearchError: LocalizedError {
+    case httpStatus(Int)
+    case api(String)
+    case unreadable
 
-/// Top-level wrapper for the Shopify `/search/suggest.json` response.
-private struct ShopifySuggestResponse: Decodable {
-    let resources: SuggestResources
+    var errorDescription: String? {
+        switch self {
+        case .httpStatus(401): "The API key was rejected. Check it in Settings."
+        // Mouser uses 403 both for bad keys and for used-up call limits.
+        case .httpStatus(403): "The request was refused. Check the API key in Settings; the call limit may also be reached."
+        case .httpStatus(429): "Too many requests. Try again later."
+        case .httpStatus(let code): "The server answered with error \(code)."
+        case .api(let message): message
+        case .unreadable: "The answer could not be read."
+        }
+    }
 }
 
-private struct SuggestResources: Decodable {
-    let results: SuggestResults
+// MARK: - SupplierSearchService
+
+/// Searches every supplier that offers a usable search API. Today that is
+/// Mouser only: Tayda, Love My Switches and Mammoth block scripted access.
+public struct SupplierSearchService: Sendable {
+    public static let shared = SupplierSearchService()
+
+    private let mouser = MouserSearcher()
+
+    /// Priced parts come first, then parts sold singly, then the lowest price.
+    /// An empty key skips Mouser.
+    public func searchAll(query: String, mouserKey: String) async -> SupplierSearchOutcome {
+        do {
+            let found = try await mouser.search(query: query, apiKey: mouserKey)
+            return SupplierSearchOutcome(results: Self.sorted(found), failures: [])
+        } catch {
+            return SupplierSearchOutcome(results: [], failures: ["Mouser: \(error.localizedDescription)"])
+        }
+    }
+
+    static func sorted(_ results: [SupplierSearchResult]) -> [SupplierSearchResult] {
+        func rank(_ r: SupplierSearchResult) -> (Int, Int, Double) {
+            (r.price == nil ? 1 : 0, r.minQuantity > 1 ? 1 : 0, r.price ?? 0)
+        }
+        return results.sorted { rank($0) < rank($1) }
+    }
 }
 
-private struct SuggestResults: Decodable {
-    let products: [SuggestProduct]
+// MARK: - MouserSearcher
+
+/// Mouser Search API v1. Needs a free key from https://www.mouser.com/api-hub/
+struct MouserSearcher: Sendable {
+    // Ephemeral, because the request URL contains the API key.
+    private let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest  = 15
+        config.timeoutIntervalForResource = 15
+        return URLSession(configuration: config)
+    }()
+
+    func search(query: String, apiKey: String) async throws -> [SupplierSearchResult] {
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, !keyword.isEmpty else { return [] }
+
+        let (data, response) = try await session.data(for: Self.request(keyword: keyword, key: key))
+        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+        return try Self.results(from: data, status: status, key: key)
+    }
+
+    static func request(keyword: String, key: String) throws -> URLRequest {
+        var components = URLComponents(string: "https://api.mouser.com/api/v1/search/keyword")!
+        components.queryItems = [URLQueryItem(name: "apiKey", value: key)]
+        var request = URLRequest(url: components.url!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = try JSONEncoder().encode(MouserRequest(SearchByKeywordRequest: .init(keyword: keyword)))
+        return request
+    }
+
+    /// Mouser reports problems in an `Errors` list, sometimes with status 200.
+    static func results(from data: Data, status: Int, key: String) throws -> [SupplierSearchResult] {
+        let response = try? JSONDecoder().decode(MouserResponse.self, from: data)
+        if let error = response?.Errors?.first {
+            var message = error.Message ?? "Mouser reported an error."
+            // Error texts can quote the key.
+            for secret in [key, key.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? key]
+            where !secret.isEmpty {
+                message = message.replacingOccurrences(of: secret, with: "(key)", options: .caseInsensitive)
+            }
+            throw SupplierSearchError.api(message)
+        }
+        guard status == 200 else { throw SupplierSearchError.httpStatus(status) }
+        guard let response else { throw SupplierSearchError.unreadable }
+
+        var seen = Set<String>()
+        return (response.SearchResults?.Parts ?? []).compactMap(\.value).compactMap { part in
+            // "N/A" marks parts Mouser lists but doesn't sell.
+            guard let sku = part.MouserPartNumber?.trimmingCharacters(in: .whitespaces),
+                  !sku.isEmpty, sku.uppercased() != "N/A", seen.insert(sku).inserted
+            else { return nil }
+            return result(for: part, sku: sku)
+        }
+    }
+
+    private static func result(for part: MouserPart, sku: String) -> SupplierSearchResult {
+        let prices = (part.PriceBreaks ?? []).compactMap { tier -> (quantity: Int, price: Double, currency: String)? in
+            let currency = tier.Currency?.nilIfEmpty ?? "USD"
+            guard let quantity = tier.Quantity,
+                  let price = tier.Price.flatMap({ Money.parse($0, currency: currency) }), price > 0
+            else { return nil }
+            return (quantity, price, currency)
+        }
+        let smallest = prices.min { $0.quantity < $1.quantity }
+        let available = part.AvailabilityInStock.flatMap { Int($0) } ?? 0
+
+        // A part number may contain "/", which would split the path.
+        let pathSafe = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+        let fallbackURL = sku.addingPercentEncoding(withAllowedCharacters: pathSafe)
+            .flatMap { URL(string: "https://www.mouser.com/ProductDetail/\($0)") }
+        let productURL = webURL(from: part.ProductDetailUrl).flatMap { $0.scheme == "https" ? $0 : nil }
+
+        return SupplierSearchResult(
+            id:           "mouser-\(sku)",
+            supplierSlug: "mouser",
+            supplierName: "Mouser Electronics",
+            sku:          sku,
+            title:        part.Description?.nilIfEmpty ?? part.ManufacturerPartNumber?.nilIfEmpty ?? sku,
+            price:        smallest?.price,
+            currency:     smallest?.currency ?? "USD",
+            minQuantity:  max(1, smallest?.quantity ?? 1),
+            inStock:      available > 0,
+            stockQty:     available,
+            url:          productURL ?? fallbackURL
+        )
+    }
 }
 
-/// A product hit from Shopify predictive search.
-private struct SuggestProduct: Decodable {
-    let id: Int
-    let title: String
-    /// Relative product URL (e.g. `/products/some-handle?_pos=1`).
-    let url: String
-    /// Shopify encodes prices as decimal strings (e.g. `"0.09"`).
-    let price: String
-    let available: Bool
-}
+// MARK: - Mouser JSON (property names follow the API)
 
-// MARK: - Mouser API request/response models (private)
-
-/// POST body sent to the Mouser Search API v1 keyword-search endpoint.
-private struct MouserSearchRequest: Encodable {
-    struct KeywordRequest: Encodable {
+private struct MouserRequest: Encodable {
+    struct Keyword: Encodable {
         let keyword: String
-        let records: Int
-        let startingRecord: Int
-        let searchOptions: String
-        let searchWithYourSignUpLanguage: String
+        var records = 8
+        var startingRecord = 0
+        var searchOptions = "string"
+        var searchWithYourSignUpLanguage = "false"
     }
-    let SearchByKeywordRequest: KeywordRequest
+    let SearchByKeywordRequest: Keyword
 }
 
-/// Top-level Mouser API response envelope.
+// Everything is optional, and an unreadable part is skipped, so one odd part
+// can't hide the others.
 private struct MouserResponse: Decodable {
-    let SearchResults: MouserSearchResults
+    struct APIError: Decodable { let Message: String? }
+    struct Results: Decodable { let Parts: [Lossy<MouserPart>]? }
+    let Errors: [APIError]?
+    let SearchResults: Results?
 }
 
-/// Container for the parts list inside a Mouser search response.
-private struct MouserSearchResults: Decodable {
-    let Parts: [MouserPart]
+private struct Lossy<T: Decodable>: Decodable {
+    let value: T?
+    init(from decoder: Decoder) { value = try? T(from: decoder) }
 }
 
-/// A single part returned by the Mouser Search API.
 private struct MouserPart: Decodable {
-    /// Manufacturer's part number (e.g. `"NE5532P"`).
-    let ManufacturerPartNumber: String
-    /// Mouser's own catalogue number, used for deep-links and as the SKU.
-    let MouserPartNumber: String
-    /// Short text description from the Mouser catalogue. May be `nil`.
-    let Description: String?
-    /// In-stock quantity as a string (Mouser returns `"1234"` not `1234`).
-    let AvailabilityInStock: String?
-    /// Tiered price breaks; empty when no pricing data is available.
-    let PriceBreaks: [MouserPriceBreak]
-}
-
-/// One quantity-tiered price point within a Mouser part listing.
-private struct MouserPriceBreak: Decodable {
-    /// Minimum order quantity for this price tier.
-    let Quantity: Int
-    /// Price string as returned by Mouser, e.g. `"$0.49"` or `"0.49"`.
-    let Price: String
-
-    /// Price as a `Double`, with any leading `$` removed.
-    var parsedPrice: Double {
-        Double(Price.replacingOccurrences(of: "$", with: "")) ?? 0
+    struct PriceBreak: Decodable {
+        let Quantity: Int?
+        let Price: String?
+        let Currency: String?
     }
+    let ManufacturerPartNumber: String?
+    let MouserPartNumber: String?
+    let Description: String?
+    let AvailabilityInStock: String?
+    let ProductDetailUrl: String?
+    let PriceBreaks: [PriceBreak]?
 }

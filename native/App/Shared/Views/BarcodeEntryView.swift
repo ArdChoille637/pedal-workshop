@@ -2,343 +2,286 @@
 // Copyright (c) 2026 Pedal Workshop Contributors
 // https://github.com/ArdChoille637/pedal-workshop
 
+import AppKit
 import SwiftUI
 import WorkshopCore
 
-// MARK: – Barcode Parser
+private struct ScannedItem: Identifiable {
+    enum Progress { case pending, applying, applied }
 
-struct ParsedBarcode: Sendable {
-    var mpn: String?
-    var supplierPN: String?
-    var quantity: Int = 1
-    var supplier: String?
-    var rawValue: String
-
-    var displayLabel: String { mpn ?? supplierPN ?? rawValue }
-}
-
-enum BarcodeParser {
-    /// Parse a raw barcode string (from USB scanner or manual entry).
-    /// Supports GS1-128 / MH10.8.2 (DigiKey, Mouser QR bag labels) and plain text.
-    static func parse(_ raw: String) -> ParsedBarcode {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        // GS1/MH10.8.2 structured format: contains header "[)>" or control chars
-        if trimmed.hasPrefix("[)>") || trimmed.contains("\u{1E}") || trimmed.contains("\u{1D}") {
-            return parseGS1(trimmed)
-        }
-        // Plain part number / value string
-        return ParsedBarcode(mpn: trimmed.isEmpty ? nil : trimmed, rawValue: trimmed)
-    }
-
-    private static func parseGS1(_ raw: String) -> ParsedBarcode {
-        // Normalize separators: GS (0x1D), RS (0x1E), FS (0x1C), CR → newline
-        var norm = raw
-        for ch in ["\u{1D}", "\u{1E}", "\u{1C}", "\u{04}"] {
-            norm = norm.replacingOccurrences(of: ch, with: "\n")
-        }
-        norm = norm.replacingOccurrences(of: "\r\n", with: "\n")
-                   .replacingOccurrences(of: "\r",   with: "\n")
-
-        var result = ParsedBarcode(rawValue: raw)
-
-        let fields = norm.components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-
-        for field in fields {
-            if field.hasPrefix("30P") {
-                // Mouser part number
-                let val = String(field.dropFirst(3))
-                if !val.isEmpty { result.supplierPN = val; result.supplier = "Mouser" }
-            } else if field.hasPrefix("1P") {
-                // DigiKey / supplier PN
-                let val = String(field.dropFirst(2))
-                if !val.isEmpty {
-                    result.supplierPN = val
-                    if val.hasSuffix("-ND") || val.hasSuffix("-1-ND") {
-                        result.supplier = "DigiKey"
-                    }
-                }
-            } else if field.hasPrefix("P") {
-                // Customer PN / MPN
-                let val = String(field.dropFirst())
-                if !val.isEmpty { result.mpn = val }
-            } else if field.hasPrefix("Q") {
-                if let qty = Int(field.dropFirst()), qty > 0 { result.quantity = qty }
-            } else if field.hasPrefix("11Z") {
-                if let qty = Int(field.dropFirst(3)), qty > 0 { result.quantity = qty }
-            }
-        }
-        return result
-    }
-}
-
-// MARK: – Scanned item model
-
-struct ScannedItem: Identifiable, Sendable {
-    let id: UUID = UUID()
+    let id = UUID()
     let barcode: ParsedBarcode
-    let matchedId: Int?          // Component.id, if matched
-    let matchedValue: String?
-    let matchedCategory: String?
-    let matchedStock: Int?
-    var quantityToAdd: Int
-    var applied: Bool = false
+    /// Inventory parts the code may mean. With more than one, the user chooses.
+    var candidates: [Component.ID] = []
+    var componentId: Component.ID?
+    var quantity: Int
+    var progress = Progress.pending
+    var error: String?
+
+    /// Still holds stock that is not in the inventory. An unreadable code has nothing to add.
+    var isOpen: Bool { progress != .applied && barcode.problem == nil }
+    var canApply: Bool { progress == .pending && componentId != nil }
 }
 
-// MARK: – Main view
-
+/// Adds stock from a USB scanner (which types like a keyboard) or typed part numbers.
 struct BarcodeEntryView: View {
-    @Environment(WorkshopStore.self) var store
-    @Environment(\.dismiss) var dismiss
+    @Environment(WorkshopStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
 
-    @State private var inputText  = ""
+    @State private var input = ""
     @State private var items: [ScannedItem] = []
-    @State private var addNewBarcode: ParsedBarcode? = nil   // triggers ComponentFormView sheet
-    @FocusState private var fieldFocused: Bool
+    @State private var addingNew: ScannedItem?
+    @State private var confirmingClose = false
+    @FocusState private var scanFieldFocused: Bool
 
-    private var pendingWithMatch: [ScannedItem] { items.filter { !$0.applied && $0.matchedId != nil } }
+    private var readyCount: Int { items.count(where: \.canApply) }
+    private var openCount: Int { items.count(where: \.isOpen) }
 
+    // No default button in this sheet, because the scanner's Return would press
+    // it. A sheet's primary toolbar action is one, so Apply All is in the content.
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                inputSection
+                scanField
                 Divider()
-                if items.isEmpty { emptyState } else { itemList }
+                if items.isEmpty {
+                    ContentUnavailableView("Ready to Scan", systemImage: "barcode.viewfinder",
+                        description: Text("DigiKey and Mouser bag labels fill in the part number and quantity."))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List($items) { $item in
+                        ScannedItemRow(
+                            store: store,
+                            item: $item,
+                            onApply: { Task { await apply(item.id) } },
+                            onAddNew: { addingNew = item },
+                            onRemove: { items.removeAll { $0.id == item.id } },
+                            refocus: { scanFieldFocused = true })
+                    }
+                }
             }
-            .navigationTitle("Barcode / Scanner Entry")
+            .navigationTitle("Scan Barcodes")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { dismiss() }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    if !pendingWithMatch.isEmpty {
-                        Button("Apply All (\(pendingWithMatch.count))") { applyAll() }
+                    Button("Done") {
+                        if openCount == 0 { dismiss() } else { confirmingClose = true }
                     }
                 }
             }
         }
-        .onAppear { fieldFocused = true }
-        .sheet(item: $addNewBarcode) { bc in
-            ComponentFormView(fromBarcode: bc)
-                .environment(store)
+        .frame(width: 640, height: 520)
+        .onAppear { scanFieldFocused = true }
+        .interactiveDismissDisabled(openCount > 0)
+        .sheet(item: $addingNew, onDismiss: { scanFieldFocused = true }) { item in
+            ComponentFormView(adding: ComponentForm(barcode: item.barcode, quantity: item.quantity)) { new in
+                update(item.id) {
+                    $0.componentId = new.id
+                    $0.error = nil
+                    $0.progress = .applied
+                }
+                // A second bag of the same part must not add it again.
+                for other in items where other.isOpen && other.componentId == nil { match(other.id) }
+            }
         }
-        .frame(minWidth: 580, minHeight: 500)
+        .confirmationDialog(
+            "\(openCount) scan\(openCount == 1 ? " is" : "s are") not in your inventory yet",
+            isPresented: $confirmingClose, titleVisibility: .visible
+        ) {
+            if readyCount > 0 {
+                Button("Apply \(readyCount) and Close") {
+                    Task { if await applyAll() { dismiss() } }
+                }
+            }
+            Button("Discard Scans", role: .destructive) { dismiss() }
+            Button("Keep Scanning", role: .cancel) { scanFieldFocused = true }
+        } message: {
+            if readyCount > 0, openCount > readyCount {
+                Text("\(openCount - readyCount) without a matching part will be discarded.")
+            }
+        }
     }
 
-    // MARK: – Input section
-
-    private var inputSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("Scan a barcode or type a part number / value",
-                  systemImage: "barcode.viewfinder")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            HStack(spacing: 8) {
-                TextField("Waiting for scan…", text: $inputText)
-                    .textFieldStyle(.plain)
-                    .font(.system(.body, design: .monospaced))
-                    .focused($fieldFocused)
-                    .onSubmit { process() }
-
-                if !inputText.isEmpty {
-                    Button { inputText = "" } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Button { process() } label: {
-                    Label("Scan", systemImage: "barcode")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(inputText.trimmingCharacters(in: .whitespaces).isEmpty)
+    private var scanField: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                TextField("Scan or type a part number or value", text: $input)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($scanFieldFocused)
+                    .onSubmit(scan)
+                Button("Add", action: scan)
+                    .disabled(input.trimmingCharacters(in: .whitespaces).isEmpty)
             }
-            .padding(10)
-            .background(.background.secondary)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-
-            Text("USB barcode scanners work automatically — just scan and the field captures the input. DigiKey and Mouser QR bag labels include quantity automatically.")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
+            HStack {
+                Text("Click this field before scanning.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Apply All (\(readyCount))") { Task { await applyAll() } }
+                    .disabled(readyCount == 0)
+            }
         }
         .padding()
     }
 
-    // MARK: – Empty state
-
-    private var emptyState: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "barcode.viewfinder")
-                .font(.system(size: 52))
-                .foregroundStyle(.secondary)
-            Text("Ready to scan")
-                .font(.title3).fontWeight(.medium)
-            Text("Scan a DigiKey or Mouser bag label to auto-extract part + quantity,\nor type any part number or component value.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    private func scan() {
+        let code = input.trimmingCharacters(in: .whitespaces)
+        input = ""
+        scanFieldFocused = true
+        guard !code.isEmpty else { return }
+        let barcode = BarcodeParser.parse(code)
+        let item = ScannedItem(barcode: barcode, quantity: barcode.quantity)
+        items.insert(item, at: 0)
+        match(item.id)
     }
 
-    // MARK: – Item list
-
-    private var itemList: some View {
-        List {
-            ForEach(items.indices, id: \.self) { i in
-                ScannedItemRow(item: $items[i]) {
-                    apply(at: i)
-                } onAddNew: {
-                    addNewBarcode = items[i].barcode
-                }
-            }
-        }
-        .listStyle(.inset)
+    private func update(_ id: ScannedItem.ID, _ change: (inout ScannedItem) -> Void) {
+        if let index = items.firstIndex(where: { $0.id == id }) { change(&items[index]) }
     }
 
-    // MARK: – Logic
+    private func match(_ id: ScannedItem.ID) {
+        update(id) {
+            $0.candidates = $0.barcode.matches(in: store.components).map(\.id)
+            $0.componentId = $0.candidates.count == 1 ? $0.candidates[0] : nil
+        }
+    }
 
-    private func process() {
-        let raw = inputText.trimmingCharacters(in: .whitespaces)
-        guard !raw.isEmpty else { return }
-
-        let parsed = BarcodeParser.parse(raw)
-
-        // Match by MPN, supplier part number, or value — each check is
-        // independent (the old early-return on an MPN mismatch skipped the
-        // remaining checks for that component and missed valid matches).
-        let comp = store.components.first { c in
-            if let mpn = parsed.mpn, let cMPN = c.mpn,
-               mpn.lowercased() == cMPN.lowercased() { return true }
-            if let spn = parsed.supplierPN, let cMPN = c.mpn,
-               spn.lowercased() == cMPN.lowercased() { return true }
-            if let mpn = parsed.mpn,
-               c.value.lowercased() == mpn.lowercased() { return true }
+    /// Returns false if the stock was not saved; the row then says why.
+    @discardableResult
+    private func apply(_ id: ScannedItem.ID) async -> Bool {
+        guard let item = items.first(where: { $0.id == id }), item.canApply else { return false }
+        scanFieldFocused = true
+        guard let component = store.components.first(where: { $0.id == item.componentId }) else {
+            update(id) { $0.error = "This part is no longer in your inventory." }
             return false
         }
-
-        let item = ScannedItem(
-            barcode:          parsed,
-            matchedId:        comp?.id,
-            matchedValue:     comp?.value,
-            matchedCategory:  comp?.category,
-            matchedStock:     comp?.quantity,
-            quantityToAdd:    parsed.quantity
-        )
-        items.insert(item, at: 0)
-        inputText   = ""
-        fieldFocused = true
-    }
-
-    private func apply(at index: Int) {
-        guard !items[index].applied, let compId = items[index].matchedId else { return }
-        let qty = items[index].quantityToAdd
-        items[index].applied = true
-        Task {
-            if let comp = store.components.first(where: { $0.id == compId }) {
-                await store.adjustQuantity(component: comp, delta: qty)
-            }
+        update(id) { $0.progress = .applying; $0.error = nil }
+        do {
+            try await store.adjustQuantity(component: component, delta: item.quantity)
+            update(id) { $0.progress = .applied }
+            return true
+        } catch {
+            update(id) { $0.progress = .pending; $0.error = error.localizedDescription }
+            return false
         }
     }
 
-    private func applyAll() {
-        for i in items.indices where !items[i].applied && items[i].matchedId != nil {
-            apply(at: i)
-        }
+    @discardableResult
+    private func applyAll() async -> Bool {
+        var allSaved = true
+        for id in items.filter(\.canApply).map(\.id) where await !apply(id) { allSaved = false }
+        return allSaved
     }
 }
 
-// MARK: – Scanned item row
-
-struct ScannedItemRow: View {
+private struct ScannedItemRow: View {
+    let store: WorkshopStore
     @Binding var item: ScannedItem
-    let onApply:   () -> Void
-    let onAddNew:  () -> Void
+    let onApply: () -> Void
+    let onAddNew: () -> Void
+    let onRemove: () -> Void
+    let refocus: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 8, height: 8)
-
+        HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(item.barcode.displayLabel)
-                        .font(.system(.body, design: .monospaced))
-                        .fontWeight(.medium)
-                        .lineLimit(1)
-                    if let sup = item.barcode.supplier {
-                        Text(sup)
-                            .font(.system(size: 9, weight: .bold))
-                            .padding(.horizontal, 4).padding(.vertical, 2)
-                            .background(Color.blue.opacity(0.12))
-                            .foregroundStyle(.blue)
-                            .clipShape(RoundedRectangle(cornerRadius: 3))
-                    }
+                    Text(item.barcode.displayLabel).fontWeight(.medium).lineLimit(1)
+                    if let supplier = item.barcode.supplier { Badge(text: supplier) }
                 }
-                if let mv = item.matchedValue, let mc = item.matchedCategory {
-                    Text("Matched: \(mv) · \(mc) · \(item.matchedStock ?? 0) in stock")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Text("No inventory match")
-                        .font(.caption).foregroundStyle(.orange)
-                }
-                if let spn = item.barcode.supplierPN, spn != item.barcode.mpn {
-                    Text("Supplier PN: \(spn)")
-                        .font(.caption2).foregroundStyle(.tertiary)
-                }
+                status.font(.callout).foregroundStyle(.secondary)
+                if let error = item.error { InlineError(message: error) }
             }
-
             Spacer()
-
-            if item.applied {
-                Label("Applied", systemImage: "checkmark.circle.fill")
-                    .font(.caption).foregroundStyle(.green)
+            if item.progress == .applied {
+                StockLabel(text: "Added \(item.quantity)", level: .enough)
             } else {
-                // Quantity stepper
-                HStack(spacing: 4) {
-                    Button {
-                        if item.quantityToAdd > 1 { item.quantityToAdd -= 1 }
-                    } label: { Image(systemName: "minus.circle") }
+                if item.barcode.problem == nil { controls }
+                Button("Remove Scan", systemImage: "xmark", action: onRemove)
+                    .labelStyle(.iconOnly)
                     .buttonStyle(.borderless)
-
-                    Text("+\(item.quantityToAdd)")
-                        .font(.system(.body, design: .monospaced))
-                        .frame(minWidth: 40, alignment: .center)
-
-                    Button { item.quantityToAdd += 1 } label: {
-                        Image(systemName: "plus.circle")
-                    }
-                    .buttonStyle(.borderless)
-                }
-
-                if item.matchedId != nil {
-                    Button("Apply", action: onApply)
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                } else {
-                    Button("Add New", action: onAddNew)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
+                    .help("Remove this scan from the list")
             }
         }
         .padding(.vertical, 4)
-        .opacity(item.applied ? 0.55 : 1.0)
+        .disabled(item.progress == .applying)
     }
 
-    private var dotColor: Color {
-        if item.applied    { return .green }
-        if item.matchedId != nil { return .blue }
-        return .orange
+    @ViewBuilder
+    private var status: some View {
+        if let problem = item.barcode.problem {
+            Text(problem.message)
+        } else if let part = store.components.first(where: { $0.id == item.componentId }) {
+            Text("\(name(part)) · \(part.quantity) in stock")
+        } else if item.candidates.count > 1 {
+            Text("\(item.candidates.count) parts match. Choose one.")
+        } else {
+            Text("Not in your inventory")
+        }
+    }
+
+    @ViewBuilder
+    private var controls: some View {
+        ScanQuantityField(quantity: $item.quantity, refocus: refocus)
+        if item.componentId != nil {
+            Button("Apply", action: onApply)
+        } else if item.candidates.count > 1 {
+            Menu("Choose Part") {
+                ForEach(store.components.filter { item.candidates.contains($0.id) }) { part in
+                    Button(name(part)) { item.componentId = part.id; refocus() }
+                }
+                Divider()
+                Button("Add New…", action: onAddNew)
+            }
+            .fixedSize()
+        } else {
+            Button("Add New…", action: onAddNew)
+        }
+    }
+
+    private func name(_ part: Component) -> String {
+        [part.displayValue, displayName(part.category), part.package, part.location]
+            .compactMap { $0 }.joined(separator: " · ")
     }
 }
 
-// MARK: – ParsedBarcode: Identifiable (for sheet binding)
-extension ParsedBarcode: Identifiable {
-    var id: String { supplierPN ?? mpn ?? rawValue }
+/// A quantity that survives a scan landing in it: the scanner types wherever
+/// the cursor is, so text that is no valid quantity restores the old number.
+private struct ScanQuantityField: View {
+    @Binding var quantity: Int
+    let refocus: () -> Void
+
+    @State private var text = ""
+    @State private var quantityBeforeTyping = 1
+    @FocusState private var focused: Bool
+
+    private let range = 1...Component.maxQuantity
+    private var typed: Int? { Int(text).flatMap { range.contains($0) ? $0 : nil } }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            TextField("Quantity to add", text: $text)
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.trailing)
+                .monospacedDigit()
+                .frame(width: 64)
+                .focused($focused)
+                .onSubmit {
+                    if typed == nil { NSSound.beep() }
+                    text = "\(quantity)"
+                    refocus()
+                }
+            Stepper("Quantity to add", value: $quantity, in: range)
+                .labelsHidden()
+        }
+        .onAppear { text = "\(quantity)" }
+        .onChange(of: text) { if focused { quantity = typed ?? quantityBeforeTyping } }
+        .onChange(of: focused) {
+            if focused { quantityBeforeTyping = quantity } else { text = "\(quantity)" }
+        }
+        .onChange(of: quantity) {
+            // A stepper click; while typing, the text is already right.
+            if typed != quantity, !focused || typed != nil { text = "\(quantity)" }
+        }
+    }
 }

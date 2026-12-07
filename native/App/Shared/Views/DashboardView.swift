@@ -5,172 +5,171 @@
 import SwiftUI
 import WorkshopCore
 
-public struct DashboardView: View {
-    @Environment(WorkshopStore.self) var store
+struct DashboardView: View {
+    @Environment(WorkshopStore.self) private var store
+    @Environment(AppNavigation.self) private var navigation
 
-    public init() {}
-
-    public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                if let s = store.summary {
-                    summaryGrid(s)
-                }
-                if let tiers = store.buildTiers {
-                    tierSection("✅  Ready to Build", items: tiers.ready, color: .green)
-                    tierSection("⚠️  ARNA 1–3 Parts", items: tiers.arna13, color: .yellow)
-                    tierSection("🔴  ARNA 4+ Parts",  items: tiers.arna4Plus, color: .red)
-                }
-                if store.summary == nil && store.buildTiers == nil {
-                    if store.isLoading {
-                        ProgressView("Loading dashboard…")
-                            .frame(maxWidth: .infinity)
-                    } else {
-                        VStack(spacing: 12) {
-                            ContentUnavailableView(
-                                "No Data",
-                                systemImage: "tray",
-                                description: Text("Click Reload to load your workshop data.")
-                            )
-                            if let err = store.error {
-                                Text(err)
-                                    .font(.caption).foregroundStyle(.red)
-                                    .multilineTextAlignment(.center)
-                                    .padding(.horizontal)
-                            }
-                            Button("Reload") { Task { await store.loadAll() } }
-                                .buttonStyle(.borderedProminent)
+    var body: some View {
+        Group {
+            if let summary = store.summary, let tiers = store.buildTiers {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 28) {
+                        cards(summary)
+                        if store.projects.isEmpty {
+                            noProjects
+                        } else {
+                            tier("Ready to Build", detail: "Every required part is in stock",
+                                 symbol: "checkmark.circle.fill", tint: .green, projects: tiers.ready)
+                            tier("Almost Ready", detail: "1–3 parts missing",
+                                 symbol: "cart.circle.fill", tint: .orange, projects: tiers.arna13)
+                            tier("Needs Parts", detail: "4 or more parts missing",
+                                 symbol: "shippingbox.circle.fill", tint: .secondary, projects: tiers.arna4Plus)
                         }
                     }
+                    .padding(20)
+                }
+            } else {
+                ContentUnavailableView {
+                    Label("Dashboard Not Available", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text("Inventory, projects or parts lists could not be loaded.")
+                } actions: {
+                    Button("Refresh") { refresh() }
                 }
             }
-            .padding()
         }
         .navigationTitle("Dashboard")
         .toolbar {
-            ToolbarItem(placement: .automatic) {
-                Button {
-                    Task { await store.loadAll() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .help("Refresh all data (⌘R)")
+            Button("Refresh", systemImage: "arrow.clockwise") { refresh() }
+                .help("Read the data files again (⌘R)")
+        }
+    }
+
+    private func refresh() {
+        Task { await store.refresh() }
+    }
+
+    private func cards(_ s: DashboardSummary) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3), spacing: 12) {
+            StatCard(value: s.totalComponents, label: "Parts on Hand") { openInventory() }
+            StatCard(value: s.totalUniqueParts, label: "Different Parts") { openInventory() }
+            StatCard(value: s.lowStockCount, label: "Low Stock", isWarning: s.lowStockCount > 0) {
+                openInventory(lowStockOnly: true)
+            }
+            StatCard(value: s.totalProjects, label: "Projects") { navigation.open(.projects) }
+            StatCard(value: s.activeBuilds, label: "Active Builds") { navigation.open(.projects) }
+            StatCard(value: s.readyToBuild, label: "Ready to Build") { navigation.open(.projects) }
+        }
+    }
+
+    /// Clears an old search, so the list shows what the card counted.
+    private func openInventory(lowStockOnly: Bool = false) {
+        store.componentSearch = ""
+        store.componentCategory = ""
+        navigation.open(.inventory, lowStockOnly: lowStockOnly)
+    }
+
+    private var noProjects: some View {
+        ContentUnavailableView {
+            Label("No Projects", systemImage: "folder")
+        } description: {
+            Text("Add a pedal project to see which parts you still need.")
+        } actions: {
+            Button("New Project…") {
+                navigation.open(.projects)
+                navigation.adding = .project
             }
         }
-        .refreshable { await store.loadAll() }
-        .task { if store.summary == nil { await store.loadAll() } }
+        .frame(maxWidth: .infinity)
     }
 
-    @ViewBuilder
-    private func summaryGrid(_ s: DashboardSummary) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 140))], spacing: 12) {
-            StatCard(value: s.totalComponents,  label: "Parts on Hand",  color: .blue)
-            StatCard(value: s.totalUniqueParts, label: "Unique Parts",   color: .purple)
-            StatCard(value: s.totalProjects,    label: "Projects",       color: .indigo)
-            StatCard(value: s.activeBuilds,     label: "Active Builds",  color: .green)
-            StatCard(value: s.readyToBuild,     label: "Ready to Build", color: .mint)
-            StatCard(value: s.lowStockCount,    label: "Low Stock",      color: s.lowStockCount > 0 ? .orange : .gray)
-        }
-    }
-
-    @ViewBuilder
-    private func tierSection(_ title: String, items: [ProjectBuildStatus], color: Color) -> some View {
+    private func tier(_ title: String, detail: String, symbol: String, tint: Color,
+                      projects: [ProjectBuildStatus]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(.headline)
-                .foregroundStyle(color)
-                .padding(.bottom, 2)
-
-            if items.isEmpty {
-                Text("No projects in this tier")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.leading, 4)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Label { Text(title) } icon: { Image(systemName: symbol).foregroundStyle(tint) }
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Text(detail).font(.callout).foregroundStyle(.secondary)
+            }
+            if projects.isEmpty {
+                Text("None right now").foregroundStyle(.secondary)
             } else {
-                ForEach(items) { status in
-                    // A launchpad, not a poster: tier rows navigate to the project.
-                    if let project = store.projects.first(where: { $0.id == status.projectId }) {
-                        NavigationLink(destination: ProjectDetailView(project: project)) {
-                            ProjectTierRow(project: status)
+                VStack(spacing: 0) {
+                    ForEach(projects) { status in
+                        if status.id != projects.first?.id { Divider().padding(.leading, 12) }
+                        if let project = store.projects.first(where: { $0.id == status.projectId }) {
+                            NavigationLink(value: project) { ProjectTierRow(status: status) }
+                                .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
-                    } else {
-                        ProjectTierRow(project: status)
                     }
                 }
+                .background(.background.secondary, in: .rect(cornerRadius: 10))
             }
         }
     }
 }
 
-struct StatCard: View {
+private struct StatCard: View {
     let value: Int
     let label: String
-    let color: Color
+    var isWarning = false
+    let action: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("\(value)")
-                .font(.system(size: 32, weight: .bold, design: .rounded))
-                .foregroundStyle(color)
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(value, format: .number)
+                        .font(.title.weight(.semibold))
+                        .monospacedDigit()
+                    if isWarning {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .accessibilityHidden(true)
+                    }
+                }
+                Text(label).font(.callout).foregroundStyle(.secondary)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.background.secondary, in: .rect(cornerRadius: 10))
+            .contentShape(.rect)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background.secondary)
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
     }
 }
 
-struct ProjectTierRow: View {
-    let project: ProjectBuildStatus
+private struct ProjectTierRow: View {
+    let status: ProjectBuildStatus
+
+    private var missing: String {
+        let parts = status.missingParts
+        let names = parts.prefix(6).map { "\($0.shortfall) × \($0.value)" }.joined(separator: ", ")
+        return "Missing: " + names + (parts.count > 6 ? ", and \(parts.count - 6) more" : "")
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(project.projectName)
-                    .font(.subheadline).fontWeight(.semibold)
-                if let et = project.effectType {
-                    Text(et)
-                        .font(.caption2)
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Color.indigo.opacity(0.15))
-                        .foregroundStyle(.indigo)
-                        .clipShape(Capsule())
+        HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(status.projectName).fontWeight(.medium)
+                    if let type = status.effectType { Badge(text: displayName(type)) }
                 }
-                Spacer()
-                Text("\(project.bomCount) parts")
-                    .font(.caption).foregroundStyle(.secondary)
-                Image(systemName: "chevron.right")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
-            if !project.missingParts.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(project.missingParts) { part in
-                            HStack(spacing: 3) {
-                                if let ref = part.reference { Text(ref + ":").font(.caption2).foregroundStyle(.secondary) }
-                                Text(part.value).font(.caption2).fontWeight(.medium)
-                                Text("×\(part.shortfall)").font(.caption2).foregroundStyle(.secondary)
-                            }
-                            .padding(.horizontal, 6).padding(.vertical, 3)
-                            .background(Color.red.opacity(0.1))
-                            .foregroundStyle(.red)
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                        }
-                    }
-                }
-                if let cost = project.estimatedCost, cost > 0 {
-                    Text("Est. acquisition: $\(String(format: "%.2f", cost))")
-                        .font(.caption).foregroundStyle(.secondary)
+                if !status.missingParts.isEmpty {
+                    Text(missing).font(.callout).foregroundStyle(.secondary)
                 }
             }
+            Spacer()
+            Text("\(status.bomCount) part\(status.bomCount == 1 ? "" : "s")")
+                .font(.callout).foregroundStyle(.secondary)
+            Image(systemName: "chevron.right")
+                .font(.caption).foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
         }
-        .padding(10)
-        .background(.background.secondary)
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .contentShape(.rect)
     }
 }

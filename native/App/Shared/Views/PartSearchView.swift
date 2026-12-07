@@ -5,112 +5,117 @@
 import SwiftUI
 import WorkshopCore
 
-/// Standalone supplier parts search (the sidebar "Price Lookup").
-///
-/// A free keyword search across the configured suppliers — Mammoth (no key
-/// needed) and Mouser (when a Mouser API key is set in Settings). Unlike
-/// `PriceLookupView`, which links a result to a specific inventory component,
-/// this is for quickly looking up live prices and stock. To save a price
-/// against a part, open a component in Inventory and use "Find Prices".
+/// The sidebar's "Price Lookup": a free search that saves nothing.
+/// `PriceLookupView` is the one that saves prices for an inventory part.
 struct PartSearchView: View {
-    @Environment(WorkshopStore.self) var store
-
-    @State private var query = ""
-    @State private var results: [SupplierSearchResult] = []
-    @State private var isLoading = false
-    @State private var searched = false
-    @State private var hasMouserKey = false
+    @State private var search = PartSearch()
 
     var body: some View {
         VStack(spacing: 0) {
-            searchBar
+            PartSearchBar(search: search)
             Divider()
-
-            if !hasMouserKey { keyHint }
-
-            if !store.supplierSearchNotices.isEmpty {
-                Label(store.supplierSearchNotices.joined(separator: " · "),
-                      systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .padding(.horizontal, 12)
-                    .padding(.top, 6)
-            }
-
-            content
+            PartSearchResults(search: search) { PriceResultRow(result: $0) }
         }
         .navigationTitle("Price Lookup")
-        .onAppear { hasMouserKey = !store.mouserAPIKey.isEmpty }
+        .onDisappear { search.cancel() }
+    }
+}
+
+// MARK: – Shared by both price searches
+
+/// One supplier search at a time. Starting a new one drops the old one, so
+/// results always belong to the last query.
+@Observable
+@MainActor
+final class PartSearch {
+    var query: String
+    private(set) var results: [SupplierSearchResult] = []
+    private(set) var failures: [String] = []
+    private(set) var isLoading = false
+    /// The last finished query.
+    private(set) var searchedQuery: String?
+    private var task: Task<Void, Never>?
+
+    init(query: String = "") { self.query = query }
+
+    var trimmedQuery: String { query.trimmingCharacters(in: .whitespaces) }
+
+    func start(in store: WorkshopStore) {
+        let query = trimmedQuery
+        guard !query.isEmpty, store.hasMouserKey else { return }
+        cancel()
+        results = []
+        failures = []
+        searchedQuery = nil
+        isLoading = true
+        task = Task {
+            let outcome = await store.searchSuppliers(query: query)
+            guard !Task.isCancelled else { return }
+            results = outcome.results
+            failures = outcome.failures
+            searchedQuery = query
+            isLoading = false
+        }
     }
 
-    // MARK: – Search bar
+    func cancel() {
+        task?.cancel()
+        isLoading = false
+    }
+}
 
-    private var searchBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("Search parts — e.g. “1N4148”, “100k resistor”, “TL072”…", text: $query)
-                .textFieldStyle(.plain)
-                .onSubmit { Task { await runSearch() } }
-            if isLoading {
-                ProgressView().scaleEffect(0.7)
-            } else {
-                Button("Search") { Task { await runSearch() } }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(query.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
+struct PartSearchBar: View {
+    @Environment(WorkshopStore.self) private var store
+    @Bindable var search: PartSearch
+
+    var body: some View {
+        HStack {
+            TextField("Search parts", text: $search.query, prompt: Text("1N4148, 100k resistor, TL072"))
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { search.start(in: store) }
+            Button("Search") { search.start(in: store) }
+                .disabled(search.trimmedQuery.isEmpty || !store.hasMouserKey)
         }
         .padding(12)
-        .background(.background.secondary)
     }
+}
 
-    // MARK: – Mouser-key hint
+/// The result list, or why there is none.
+struct PartSearchResults<Row: View>: View {
+    @Environment(WorkshopStore.self) private var store
+    let search: PartSearch
+    @ViewBuilder let row: (SupplierSearchResult) -> Row
 
-    private var keyHint: some View {
-        Label("Add a Mouser API key in Settings to search (it's free at mouser.com/api-hub).",
-              systemImage: "key")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.yellow.opacity(0.08))
-    }
-
-    // MARK: – Content
-
-    @ViewBuilder
-    private var content: some View {
-        if isLoading {
-            ProgressView("Searching…")
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if results.isEmpty {
-            ContentUnavailableView {
-                Label(searched ? "No results" : "Search for parts",
-                      systemImage: searched ? "cart.badge.questionmark" : "magnifyingglass")
-            } description: {
-                Text(searched
-                     ? "No matches from Mouser. Try a different term."
-                     : "Look up live prices and stock from Mouser.")
+    var body: some View {
+        Group {
+            if search.isLoading {
+                ProgressView("Searching…")
+            } else if !search.results.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    if !search.failures.isEmpty {
+                        InlineError(message: search.failures.joined(separator: "\n")).padding(12)
+                    }
+                    List(search.results) { row($0) }
+                }
+            } else if !store.hasMouserKey {
+                ContentUnavailableView {
+                    Label("Mouser Key Needed", systemImage: "key")
+                } description: {
+                    Text("Prices come from Mouser. Get a free API key at mouser.com/api-hub and add it in Settings.")
+                } actions: {
+                    SettingsLink { Text("Open Settings…") }
+                }
+            } else if !search.failures.isEmpty {
+                ContentUnavailableView("Search Failed", systemImage: "exclamationmark.triangle",
+                    description: Text(search.failures.joined(separator: "\n")))
+            } else if let query = search.searchedQuery {
+                ContentUnavailableView("No Results", systemImage: "magnifyingglass",
+                    description: Text("Mouser has no match for “\(query)”. Try a different search."))
+            } else {
+                ContentUnavailableView("Search for Parts", systemImage: "magnifyingglass",
+                    description: Text("See current prices and stock at Mouser."))
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            List(results) { result in
-                // No per-component link in standalone search — onSave omitted.
-                PriceResultRow(result: result, isSaved: false)
-            }
-            .listStyle(.inset)
         }
-    }
-
-    // MARK: – Actions
-
-    private func runSearch() async {
-        let q = query.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { return }
-        isLoading = true
-        results = await store.searchSuppliers(query: q)
-        isLoading = false
-        searched = true
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

@@ -5,120 +5,49 @@
 import SwiftUI
 import WorkshopCore
 
-private let kBOMCategories = [
-    "resistor", "capacitor", "ic", "transistor", "diode",
-    "potentiometer", "switch", "jack", "connector",
-    "enclosure", "hardware", "consumable", "other"
-]
+/// Adds or edits one row of a project's parts list.
+struct BOMItemFormView: View {
+    @Environment(WorkshopStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
 
-public struct BOMItemFormView: View {
-    @Environment(WorkshopStore.self) var store
-    @Environment(\.dismiss) var dismiss
-
-    let project: Project
+    private let project: Project
     /// The row being edited, or nil when adding a new one.
-    let editing: BOMItem?
+    private let editing: BOMItem?
 
     @State private var form: BOMItemForm
-    @State private var saving = false
     @State private var linkSearch = ""
+    @State private var saving = false
+    @State private var errorMessage: String?
 
-    public init(project: Project, editing: BOMItem? = nil) {
+    init(project: Project, editing: BOMItem? = nil) {
         self.project = project
         self.editing = editing
         _form = State(initialValue: editing.map(BOMItemForm.init(from:)) ?? BOMItemForm())
     }
 
-    /// A saved row may carry a category the picker doesn't list; keep it selectable.
-    private var categories: [String] {
-        kBOMCategories.contains(form.category) ? kBOMCategories : kBOMCategories + [form.category]
-    }
-
-    public var body: some View {
+    var body: some View {
         NavigationStack {
             Form {
-                // ── BOM Item fields ───────────────────────────────────────
-                Section("BOM Item") {
-                    TextField("Reference (e.g. R1, C3, IC1…)", text: $form.reference)
+                Section {
                     Picker("Category", selection: $form.category) {
-                        ForEach(categories, id: \.self) { cat in
-                            Text(cat.capitalized).tag(cat)
+                        ForEach(PartCategory.options(including: form.category), id: \.self) {
+                            Text(displayName($0)).tag($0)
                         }
                     }
-                    TextField("Value (required)", text: $form.value)
-                    Stepper("Quantity: \(form.quantity)", value: $form.quantity, in: 1...9999)
-                    Toggle("Optional component", isOn: $form.isOptional)
-                }
-
-                Section("Notes") {
-                    TextField("Notes", text: $form.notes)
-                }
-
-                // ── Inventory link status ─────────────────────────────────
-                Section("Link to Inventory") {
-                    if let cid = form.componentId,
-                       let comp = store.components.first(where: { $0.id == cid }) {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(comp.value)
-                                    .font(.system(.body, design: .monospaced))
-                                    .foregroundStyle(.green)
-                                Text(comp.category).font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Text("\(comp.quantity) in stock")
-                                .font(.caption2)
-                                .foregroundStyle(comp.isLowStock ? .orange : .secondary)
-                            Button("Clear") { form.componentId = nil; linkSearch = "" }
-                                .buttonStyle(.borderless).foregroundStyle(.red)
-                        }
-                        if let editing, form.dropsLink(of: editing) {
-                            Text("You changed the part, so saving removes this link. Click Clear to pick another.")
-                                .font(.caption).foregroundStyle(.orange)
-                        }
-                    } else {
-                        // Search field — results appear only when there is text
-                        TextField("Search inventory…", text: $linkSearch)
-                            .autocorrectionDisabled()
+                    TextField("Value", text: $form.value, prompt: Text("10k, 100nF, TL072"))
+                    TextField("Reference", text: $form.reference, prompt: Text("R1, C3, IC1"))
+                    LabeledContent("Quantity") {
+                        QuantityField(title: "Quantity", value: $form.quantity, range: 1...9999)
                     }
+                    Toggle("Optional part", isOn: $form.isOptional)
+                    TextField("Notes", text: $form.notes, prompt: Text("Optional"))
                 }
-
-                // ── Results: only shown while search field has text ────────
-                if !linkSearch.isEmpty {
-                    Section("Matches (\(filteredLinkComponents.count))") {
-                        if filteredLinkComponents.isEmpty {
-                            Text("No matching components")
-                                .foregroundStyle(.secondary).font(.caption)
-                        } else {
-                            ForEach(filteredLinkComponents.prefix(20)) { comp in
-                                Button {
-                                    form.componentId = comp.id
-                                    form.pickedLink  = true
-                                    form.category    = comp.category
-                                    if form.value.isEmpty { form.value = comp.value }
-                                    linkSearch = ""          // collapse results after selection
-                                } label: {
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(comp.value)
-                                                .font(.system(.body, design: .monospaced))
-                                                .foregroundStyle(.primary)
-                                            Text(comp.category)
-                                                .font(.caption).foregroundStyle(.secondary)
-                                        }
-                                        Spacer()
-                                        Text("×\(comp.quantity)")
-                                            .font(.caption2)
-                                            .foregroundStyle(comp.isLowStock ? .orange : .secondary)
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
+                linkSection
+                if let errorMessage {
+                    Section { InlineError(message: errorMessage) }
                 }
             }
-            .navigationTitle(editing == nil ? "Add BOM Item to \(project.name)" : "Edit BOM Item")
+            .navigationTitle(editing == nil ? "Add Part to \(project.name)" : "Edit Part")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -129,26 +58,87 @@ public struct BOMItemFormView: View {
                 }
             }
         }
+        .formSheet(height: 560)
     }
 
-    private var filteredLinkComponents: [Component] {
-        let q = linkSearch.lowercased()
-        return store.components.filter {
-            $0.value.lowercased().contains(q) ||
-            $0.category.lowercased().contains(q) ||
-            ($0.description?.lowercased().contains(q) ?? false)
+    // MARK: – Inventory link
+
+    private var linkSection: some View {
+        Section {
+            if let linked = store.components.first(where: { $0.id == form.componentId }) {
+                HStack {
+                    partLabel(linked)
+                    Button("Remove Link") { form.componentId = nil }
+                }
+                if form.dropsLink {
+                    Label("You changed the part, so saving removes this link.",
+                          systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                }
+            } else {
+                TextField("Find part", text: $linkSearch, prompt: Text("Value, category or part number"))
+                    .autocorrectionDisabled()
+                if !linkSearch.isEmpty { matchRows }
+            }
+        } header: {
+            Text("Inventory Link")
+        } footer: {
+            Text("Parts with the same category and value are found without a link. Link a part to use that exact one.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var matchRows: some View {
+        let matches = store.components.filter { part in
+            [part.displayValue, part.category, part.description, part.mpn]
+                .contains { $0?.localizedCaseInsensitiveContains(linkSearch) ?? false }
+        }
+        if matches.isEmpty {
+            Text("No matching parts").foregroundStyle(.secondary)
+        }
+        ForEach(matches.prefix(20)) { part in
+            Button {
+                form.link(to: part)
+                linkSearch = ""
+            } label: {
+                partLabel(part).contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+        }
+        if matches.count > 20 {
+            Text("\(matches.count - 20) more. Type more to narrow the list.").foregroundStyle(.secondary)
+        }
+    }
+
+    private func partLabel(_ part: Component) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(part.displayValue).fontWeight(.medium)
+                Text([displayName(part.category), part.description, part.package]
+                    .compactMap { $0 }.joined(separator: " · "))
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Text("\(part.quantity) in stock").monospacedDigit().foregroundStyle(.secondary)
         }
     }
 
     private func save() {
         saving = true
         Task {
-            if let editing {
-                await store.updateBOMItem(form.applied(to: editing))
-            } else {
-                await store.addBOMItem(form, to: project)
+            do {
+                if let editing {
+                    try await store.updateBOMItem(form.applied(to: editing))
+                } else {
+                    try await store.addBOMItem(form, to: project)
+                }
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+                saving = false
             }
-            dismiss()
         }
     }
 }

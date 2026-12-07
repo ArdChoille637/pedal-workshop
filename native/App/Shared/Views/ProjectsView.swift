@@ -6,241 +6,242 @@ import AppKit
 import SwiftUI
 import WorkshopCore
 
-public struct ProjectsView: View {
-    @Environment(WorkshopStore.self) var store
-    @State private var showingAdd = false
+struct ProjectsView: View {
+    @Environment(WorkshopStore.self) private var store
+    @Environment(AppNavigation.self) private var navigation
 
-    public init() {}
+    @State private var editing: Project?
+    @State private var deleting: Project?
 
-    public var body: some View {
+    var body: some View {
         Group {
-            if store.projects.isEmpty && store.isLoading {
-                ProgressView("Loading projects…").frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if store.projects.isEmpty {
-                ContentUnavailableView("No projects", systemImage: "folder",
-                    description: Text("Tap + to create your first pedal project."))
+            if store.projects.isEmpty {
+                empty
             } else {
                 List(store.projects) { project in
-                    ProjectListItem(project: project)
+                    NavigationLink(value: project) { ProjectRow(project: project) }
+                        .contextMenu {
+                            Button("Edit…") { editing = project }
+                            Divider()
+                            Button("Delete…", role: .destructive) { deleting = project }
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button("Delete", systemImage: "trash", role: .destructive) { deleting = project }
+                        }
                 }
             }
         }
         .navigationTitle("Projects")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button {
-                    showingAdd = true
-                } label: {
-                    Image(systemName: "plus")
+                Button("New Project", systemImage: "plus") { navigation.adding = .project }
+                    .help("Add a project (⌘N)")
+            }
+        }
+        .sheet(isPresented: navigation.isAdding(.project)) { ProjectFormView() }
+        .sheet(item: $editing) { ProjectFormView(editing: $0) }
+        .confirmationDialog(
+            "Delete “\(deleting?.name ?? "")”?",
+            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+            titleVisibility: .visible,
+            presenting: deleting
+        ) { project in
+            Button("Delete", role: .destructive) {
+                Task { await store.perform { try await store.deleteProject(project) } }
+            }
+        } message: { _ in
+            Text("The project and its parts list are deleted. Client jobs are kept. This can't be undone.")
+        }
+    }
+
+    @ViewBuilder
+    private var empty: some View {
+        if store.summary == nil {
+            ContentUnavailableView("Projects Not Available", systemImage: "exclamationmark.triangle",
+                description: Text("Some data files could not be loaded. Choose View > Refresh to try again."))
+        } else {
+            ContentUnavailableView {
+                Label("No Projects", systemImage: AppSection.projects.systemImage)
+            } description: {
+                Text("Add a pedal project to list its parts and see what you still need.")
+            } actions: {
+                Button("New Project…") { navigation.adding = .project }
+            }
+        }
+    }
+}
+
+private struct ProjectRow: View {
+    let project: Project
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(project.name).font(.headline)
+                if let type = project.effectType {
+                    Text(displayName(type)).font(.callout).foregroundStyle(.secondary)
+                }
+                if let description = project.description {
+                    Text(description).font(.callout).foregroundStyle(.secondary).lineLimit(2)
                 }
             }
-        }
-        .sheet(isPresented: $showingAdd) {
-            ProjectFormView()
-                .environment(store)
-        }
-        .refreshable { await store.loadProjects() }
-        .task { if store.projects.isEmpty { await store.loadProjects() } }
-    }
-}
-
-// MARK: – Project List Item (owns edit/delete state for swipe + context menu)
-
-private struct ProjectListItem: View {
-    @Environment(WorkshopStore.self) var store
-    let project: Project
-    @State private var showingEdit = false
-    @State private var showingDeleteConfirm = false
-
-    var body: some View {
-        NavigationLink(destination: ProjectDetailView(project: project)) {
-            ProjectRow(project: project)
-        }
-        .swipeActions(edge: .leading, allowsFullSwipe: false) {
-            Button { showingEdit = true } label: {
-                Label("Edit", systemImage: "pencil")
-            }.tint(.blue)
-        }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(role: .destructive) { showingDeleteConfirm = true } label: {
-                Label("Delete", systemImage: "trash")
-            }
-        }
-        .contextMenu {
-            Button("Edit") { showingEdit = true }
-            Divider()
-            Button("Delete", role: .destructive) { showingDeleteConfirm = true }
-        }
-        .sheet(isPresented: $showingEdit) {
-            ProjectFormView(editing: project).environment(store)
-        }
-        .confirmationDialog(
-            "Delete \"\(project.name)\"?",
-            isPresented: $showingDeleteConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("Delete", role: .destructive) {
-                Task { await store.deleteProject(project) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This also deletes all BOM items for this project.")
-        }
-    }
-}
-
-// MARK: – Project Row
-
-struct ProjectRow: View {
-    let project: Project
-
-    var statusColor: Color {
-        switch project.status {
-        case "design":         return .blue
-        case "prototype":      return .purple
-        case "parts_sourcing": return .yellow
-        case "production":     return .green
-        case "complete":       return .teal
-        case "archived":       return .gray
-        default:               return .gray
-        }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text(project.name).font(.headline)
-                Spacer()
-                Text(project.status.replacingOccurrences(of: "_", with: " "))
-                    .font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(statusColor.opacity(0.15))
-                    .foregroundStyle(statusColor)
-                    .clipShape(Capsule())
-            }
-            if let et = project.effectType {
-                Text(et).font(.caption).foregroundStyle(.indigo)
-            }
-            if let desc = project.description {
-                Text(desc).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-            }
+            Spacer()
+            Badge(text: displayName(project.status))
         }
         .padding(.vertical, 4)
     }
 }
 
-// MARK: – Project Detail
+// MARK: – Project page
 
 struct ProjectDetailView: View {
-    @Environment(WorkshopStore.self) var store
+    @Environment(WorkshopStore.self) private var store
+    @Environment(AppNavigation.self) private var navigation
+
+    /// The project when its page was opened; only its id is used for display.
     let project: Project
-    @State private var bomItems: [BOMItem] = []
-    @State private var loading = true
-    @State private var showingAddBOM = false
+
+    @State private var showingEdit = false
     @State private var editingItem: BOMItem?
+    @State private var deletingItem: BOMItem?
 
     var body: some View {
-        List {
+        if let current = store.projects.first(where: { $0.id == project.id }) {
+            page(for: current)
+        } else {
+            ContentUnavailableView("Project Not Found", systemImage: "folder.badge.questionmark",
+                description: Text("It is no longer in your data files."))
+                .navigationTitle(project.name)
+        }
+    }
+
+    private func page(for project: Project) -> some View {
+        let items = store.bomItems(for: project)
+
+        return List {
             Section("Info") {
-                if let et = project.effectType {
-                    LabeledContent("Effect Type", value: et)
+                if let type = project.effectType {
+                    LabeledContent("Effect type", value: displayName(type))
                 }
-                LabeledContent("Status",
-                    value: project.status.replacingOccurrences(of: "_", with: " "))
-                if let desc = project.description {
-                    Text(desc).foregroundStyle(.secondary)
+                LabeledContent("Status", value: displayName(project.status))
+                if let description = project.description {
+                    Text(description).textSelection(.enabled)
                 }
             }
 
-            if !loading && !bomItems.isEmpty {
-                shoppingSection
+            // Without the inventory every part would look missing.
+            if store.summary != nil && !items.isEmpty {
+                shoppingSection(for: project, items: items)
             }
 
-            Section("Bill of Materials (\(bomItems.count))") {
-                if loading {
-                    ProgressView()
-                } else if bomItems.isEmpty {
-                    Text("No BOM items").foregroundStyle(.secondary)
+            Section("Parts List (\(items.count))") {
+                if !items.isEmpty {
+                    let levels = BuildAnalyzer.availability(of: items, components: store.components)
+                    ForEach(items) { row(for: $0, level: levels[$0.id]) }
+                } else if store.summary == nil {
+                    Text("Some data files could not be loaded. Choose View > Refresh to try again.")
+                        .foregroundStyle(.secondary)
                 } else {
-                    let levels = BuildAnalyzer.availability(of: bomItems, components: store.components)
-                    ForEach(bomItems) { item in
-                        HStack {
-                            if let ref = item.reference {
-                                Text(ref)
-                                    .font(.system(.caption, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 40, alignment: .leading)
-                            }
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.value)
-                                    .font(.system(.body, design: .monospaced))
-                                Text(item.category).font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            bomStatusView(levels[item.id])
-                            Button {
-                                editingItem = item
-                            } label: {
-                                Image(systemName: "pencil")
-                            }
-                            .buttonStyle(.borderless)
-                            .help("Edit this item")
-                        }
-                        .contextMenu {
-                            Button("Edit…") { editingItem = item }
-                            Button("Delete", role: .destructive) { delete(item) }
-                        }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                            Button(role: .destructive) {
-                                delete(item)
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
-                        }
+                    HStack {
+                        Text("No parts yet").foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Add Part…") { navigation.adding = .projectPart }
                     }
                 }
             }
 
-            if let notes = project.notes, !notes.isEmpty {
+            if let notes = project.notes {
                 Section("Design Notes") {
-                    Text(notes).font(.body).foregroundStyle(.secondary)
+                    Text(notes).textSelection(.enabled)
                 }
             }
         }
         .navigationTitle(project.name)
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    showingAddBOM = true
-                } label: {
-                    Image(systemName: "plus")
-                }
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button("Edit Project", systemImage: "pencil") { showingEdit = true }
+                    .help("Edit the name, status and notes")
+                Button("Add Part", systemImage: "plus") { navigation.adding = .projectPart }
+                    .help("Add a part to this project (⌘N)")
             }
         }
-        .sheet(isPresented: $showingAddBOM) {
-            BOMItemFormView(project: project)
-                .environment(store)
-                .onDisappear {
-                    Task { await reloadBOM() }
-                }
+        .sheet(isPresented: $showingEdit) { ProjectFormView(editing: project) }
+        .sheet(isPresented: navigation.isAdding(.projectPart)) { BOMItemFormView(project: project) }
+        .sheet(item: $editingItem) { BOMItemFormView(project: project, editing: $0) }
+        .confirmationDialog(
+            "Remove “\(deletingItem.map(name(of:)) ?? "")” from the parts list?",
+            isPresented: Binding(get: { deletingItem != nil }, set: { if !$0 { deletingItem = nil } }),
+            titleVisibility: .visible,
+            presenting: deletingItem
+        ) { item in
+            Button("Remove", role: .destructive) {
+                Task { await store.perform { try await store.deleteBOMItem(item) } }
+            }
+        } message: { _ in
+            Text("Your inventory does not change. This can't be undone.")
         }
-        .sheet(item: $editingItem) { item in
-            BOMItemFormView(project: project, editing: item)
-                .environment(store)
-                .onDisappear {
-                    Task { await reloadBOM() }
-                }
+    }
+
+    private func name(of item: BOMItem) -> String {
+        [item.reference, item.value].compactMap { $0 }.joined(separator: " ")
+    }
+
+    // MARK: – Parts list
+
+    private func row(for item: BOMItem, level: PartAvailability?) -> some View {
+        HStack {
+            Text("\(item.quantity) ×")
+                .monospacedDigit()
+                .frame(minWidth: 40, alignment: .trailing)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.value).fontWeight(.medium)
+                Text([displayName(item.category), item.reference, item.notes]
+                    .compactMap { $0 }.joined(separator: " · "))
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if item.isOptional != 0 { Badge(text: "Optional") }
+            if store.summary != nil { stockLabel(for: item, level: level) }
+            Button("Edit \(name(of: item))", systemImage: "pencil") { editingItem = item }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .help("Edit this part")
         }
-        .task {
-            await reloadBOM()
+        .contextMenu {
+            Button("Edit…") { editingItem = item }
+            Divider()
+            Button("Remove…", role: .destructive) { deletingItem = item }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button("Remove", systemImage: "trash", role: .destructive) { deletingItem = item }
         }
     }
 
     @ViewBuilder
-    private var shoppingSection: some View {
-        let list = BuildAnalyzer.shoppingList(
-            for: bomItems, components: store.components, listings: store.supplierListings)
+    private func stockLabel(for item: BOMItem, level: PartAvailability?) -> some View {
+        if let level {
+            if level.isEnough {
+                StockLabel(text: "\(level.onHand) in stock", level: .enough)
+            } else if level.onHand >= item.quantity {
+                // Enough for this row alone, so a plain "3 in stock" would look wrong.
+                StockLabel(text: "\(level.onHand) in stock, shared", level: .short)
+                    .help("Other rows use the same stock, and there is not enough for all of them")
+            } else {
+                StockLabel(text: level.onHand == 0 ? "None in stock" : "Only \(level.onHand) in stock",
+                           level: .short)
+            }
+        } else {
+            StockLabel(text: "Not in inventory", level: .none)
+        }
+    }
 
-        Section("Shopping List (\(list.lines.count))") {
+    // MARK: – Shopping list
+
+    private func shoppingSection(for project: Project, items: [BOMItem]) -> some View {
+        let list = BuildAnalyzer.shoppingList(
+            for: items, components: store.components, listings: store.supplierListings)
+
+        return Section("Shopping List (\(list.lines.count))") {
             if list.lines.isEmpty {
                 Text("Nothing to buy. You have every required part.")
                     .foregroundStyle(.secondary)
@@ -248,15 +249,15 @@ struct ProjectDetailView: View {
                 ForEach(list.lines) { line in
                     HStack {
                         Text("\(line.quantity) ×")
-                            .font(.system(.body, design: .monospaced))
-                            .frame(width: 40, alignment: .trailing)
+                            .monospacedDigit()
+                            .frame(minWidth: 40, alignment: .trailing)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(line.value).font(.system(.body, design: .monospaced))
-                            Text(([line.category] + line.references).joined(separator: " · "))
-                                .font(.caption).foregroundStyle(.secondary)
+                            Text(line.value).fontWeight(.medium)
+                            Text(([displayName(line.category)] + line.references).joined(separator: " · "))
+                                .font(.callout).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        priceView(line)
+                        price(of: line)
                     }
                 }
                 HStack {
@@ -266,7 +267,7 @@ struct ProjectDetailView: View {
                     }
                     if list.unpricedCount > 0 {
                         Text("\(list.unpricedCount) without a saved price")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.callout).foregroundStyle(.secondary)
                     }
                     Spacer()
                     Button("Copy List") {
@@ -279,46 +280,16 @@ struct ProjectDetailView: View {
     }
 
     @ViewBuilder
-    private func priceView(_ line: ShoppingLine) -> some View {
+    private func price(of line: ShoppingLine) -> some View {
         if let listing = line.listing, let cost = line.cost {
             VStack(alignment: .trailing, spacing: 2) {
-                Text(cost.formatted(.currency(code: listing.currency)))
-                    .font(.system(.body, design: .monospaced))
+                Text(Money.format(cost, currency: listing.currency)).monospacedDigit()
                 if let name = store.suppliers.first(where: { $0.id == listing.supplierId })?.name {
-                    Text(name).font(.caption).foregroundStyle(.secondary)
+                    Text(name).font(.callout).foregroundStyle(.secondary)
                 }
             }
         } else {
-            Text("no saved price").font(.caption2).foregroundStyle(.tertiary)
-        }
-    }
-
-    private func delete(_ item: BOMItem) {
-        Task {
-            await store.deleteBOMItem(item)
-            await reloadBOM()
-        }
-    }
-
-    private func reloadBOM() async {
-        loading = true
-        bomItems = await store.bomItems(for: project)
-        loading = false
-    }
-
-    @ViewBuilder
-    private func bomStatusView(_ level: PartAvailability?) -> some View {
-        if let level {
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(level.isEnough ? Color.green : Color.orange)
-                    .frame(width: 8, height: 8)
-                Text("\(level.onHand)")
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(level.isEnough ? .green : .orange)
-            }
-        } else {
-            Text("not in inventory").font(.caption2).foregroundStyle(.tertiary)
+            Text("No saved price").font(.callout).foregroundStyle(.secondary)
         }
     }
 }

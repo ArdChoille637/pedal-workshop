@@ -2,83 +2,103 @@
 // Copyright (c) 2026 Pedal Workshop Contributors
 // https://github.com/ArdChoille637/pedal-workshop
 
-// macOS-only: thumbnail loading for GIF / JPG / PNG / PDF schematics.
-#if os(macOS)
 import AppKit
+import ImageIO
 import PDFKit
 import WorkshopCore
 
-/// Async thumbnail loader with NSCache. Each cell calls thumbnail(for:) on appear;
-/// LazyVGrid ensures only visible cells trigger loads.
+/// Decodes schematic files in the background and caches the grid's thumbnails.
 actor SchematicImageLoader {
     static let shared = SchematicImageLoader()
 
-    private let cache: NSCache<NSString, NSImage> = {
-        let c = NSCache<NSString, NSImage>()
-        c.totalCostLimit = 64 * 1024 * 1024   // 64 MB cap
-        return c
+    /// Pixels on the longer side: sharp on Retina at the grid's cell size.
+    private static let thumbnailSize = 720
+    private static let maxRunning = 4
+
+    private let cache: NSCache<NSString, CGImage> = {
+        let cache = NSCache<NSString, CGImage>()
+        cache.totalCostLimit = 192 * 1024 * 1024
+        return cache
     }()
+    private var running = 0
+    private var waiting: [CheckedContinuation<Void, Never>] = []
 
     private init() {}
 
-    // MARK: – Public
-
-    /// Returns a thumbnail for display in the grid (~300 pt wide).
-    func thumbnail(for schematic: Schematic) async -> NSImage? {
-        let key = NSString(string: schematic.filePath)
+    /// A thumbnail for the grid. Nil if the file can't be shown or the task was cancelled.
+    func thumbnail(for schematic: Schematic) async -> CGImage? {
+        let key = schematic.filePath as NSString
         if let hit = cache.object(forKey: key) { return hit }
 
-        // Read only from the app bundle — never ~/Documents (no TCC prompt).
-        guard let url = schematic.fileURL,
-              let raw = await load(url: url, type: schematic.fileType) else { return nil }
+        await waitForTurn()
+        defer { endTurn() }
+        // Cells that scrolled away while waiting give up their turn here.
+        guard !Task.isCancelled else { return nil }
 
-        let thumb = scaled(raw, maxDimension: 360)
-        let cost  = Int(thumb.size.width * thumb.size.height * 4)
-        cache.setObject(thumb, forKey: key, cost: cost)
-        return thumb
+        guard let image = await Self.decodeThumbnail(of: schematic) else { return nil }
+        cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+        return image
     }
 
-    /// Full-resolution image for the detail view.
-    func fullImage(for schematic: Schematic) async -> NSImage? {
-        guard let url = schematic.fileURL else { return nil }
-        return await load(url: url, type: schematic.fileType)
+    /// The full image for the schematic's page. Does not wait for thumbnails.
+    @concurrent
+    nonisolated static func fullImage(at url: URL) async -> CGImage? {
+        decodeImage(at: url, maxSize: nil)
     }
 
-    // MARK: – Private
+    // MARK: – Limit on parallel work
 
-    private func load(url: URL, type: String) async -> NSImage? {
-        switch type.lowercased() {
-        case "pdf":
-            return renderPDF(url: url)
-        default:
-            // NSImage handles GIF, JPG, PNG natively
-            return NSImage(contentsOf: url)
+    private func waitForTurn() async {
+        if running < Self.maxRunning {
+            running += 1
+        } else {
+            await withCheckedContinuation { waiting.append($0) }
         }
     }
 
-    private func renderPDF(url: URL) -> NSImage? {
-        guard let doc  = PDFDocument(url: url),
-              let page = doc.page(at: 0) else { return nil }
-        let bounds = page.bounds(for: .mediaBox)
-        guard bounds.width > 0, bounds.height > 0 else { return nil }
-        // Render at 2× a 400-pt-wide thumbnail
-        let scale   = (400 * 2) / max(bounds.width, bounds.height)
-        let size    = NSSize(width: bounds.width * scale, height: bounds.height * scale)
-        return page.thumbnail(of: size, for: .mediaBox)
+    /// Hands the turn to the next one waiting, so `running` stays the same.
+    private func endTurn() {
+        if waiting.isEmpty {
+            running -= 1
+        } else {
+            waiting.removeFirst().resume()
+        }
     }
 
-    private func scaled(_ image: NSImage, maxDimension: CGFloat) -> NSImage {
-        let src = image.size
-        guard src.width > 0, src.height > 0 else { return image }
-        let scale  = min(maxDimension / src.width, maxDimension / src.height, 1.0)
-        let dst    = NSSize(width: src.width * scale, height: src.height * scale)
-        let result = NSImage(size: dst)
-        result.lockFocus()
-        image.draw(in: CGRect(origin: .zero, size: dst),
-                   from: CGRect(origin: .zero, size: src),
-                   operation: .copy, fraction: 1.0)
-        result.unlockFocus()
-        return result
+    // MARK: – Decoding
+
+    @concurrent
+    private nonisolated static func decodeThumbnail(of schematic: Schematic) async -> CGImage? {
+        guard let url = schematic.fileURL else { return nil }
+        return schematic.isPDF ? renderFirstPage(of: url) : decodeImage(at: url, maxSize: thumbnailSize)
+    }
+
+    private nonisolated static func decodeImage(at url: URL, maxSize: Int?) -> CGImage? {
+        // ImageIO's "thumbnail" without a size limit is the whole image, turned upright.
+        var options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        if let maxSize { options[kCGImageSourceThumbnailMaxPixelSize] = maxSize }
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+            return image
+        }
+        // AppKit reads a few damaged files that ImageIO refuses.
+        return NSImage(contentsOf: url)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+    }
+
+    private nonisolated static func renderFirstPage(of url: URL) -> CGImage? {
+        guard let document = PDFDocument(url: url), let page = document.page(at: 0) else { return nil }
+        let size = CGSize(width: thumbnailSize, height: thumbnailSize)
+        // The page is drawn only when the image is read, and a page without its document is blank.
+        return withExtendedLifetime(document) {
+            page.thumbnail(of: size, for: .cropBox).cgImage(forProposedRect: nil, context: nil, hints: nil)
+        }
     }
 }
-#endif
+
+extension Schematic {
+    var isPDF: Bool { fileType.lowercased() == "pdf" }
+}

@@ -27,7 +27,7 @@ public struct Supplier: Codable, Identifiable, Hashable, Sendable {
 
 // MARK: – Supplier listing (saved price + SKU link)
 
-public struct SupplierListing: Codable, Identifiable, Sendable {
+public struct SupplierListing: Codable, Identifiable, Hashable, Sendable {
     public let id: Int
     public var supplierId: Int
     public var componentId: Int?
@@ -38,6 +38,11 @@ public struct SupplierListing: Codable, Identifiable, Sendable {
     public var inStock: Bool
     public var url: String?
     public var lastChecked: String
+    /// Smallest quantity sold at `price`. Nil in files from older versions means 1.
+    public var minQuantity: Int? = nil
+
+    /// The product page, or nil if the saved link is not a web address.
+    public var webURL: URL? { WorkshopCore.webURL(from: url) }
 
     enum CodingKeys: String, CodingKey {
         case id, sku, title, price, currency, url
@@ -45,6 +50,7 @@ public struct SupplierListing: Codable, Identifiable, Sendable {
         case componentId = "component_id"
         case inStock     = "in_stock"
         case lastChecked = "last_checked"
+        case minQuantity = "min_quantity"
     }
 }
 

@@ -66,6 +66,22 @@ public struct Job: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+/// Due dates are stored as yyyy-MM-dd, meaning that day in the user's time zone.
+public enum DueDate {
+    private static var style: Date.ISO8601FormatStyle {
+        Date.ISO8601FormatStyle(timeZone: .current).year().month().day()
+    }
+
+    /// Nil unless the whole text is a date. The parser alone ignores what
+    /// follows one, and "2026-12-01 morning" would lose its last word.
+    public static func date(from text: String) -> Date? {
+        guard let date = try? style.parse(text), self.text(from: date) == text else { return nil }
+        return date
+    }
+
+    public static func text(from date: Date) -> String { date.formatted(style) }
+}
+
 public struct ClientForm: Sendable {
     public var name = ""
     public var email = ""
@@ -74,6 +90,16 @@ public struct ClientForm: Sendable {
     public init() {}
     public init(from c: Client) {
         name = c.name; email = c.email ?? ""; phone = c.phone ?? ""; notes = c.notes ?? ""
+    }
+
+    /// `client` with this form's fields.
+    public func applied(to client: Client) -> Client {
+        var updated = client
+        updated.name  = name
+        updated.email = email.nilIfEmpty
+        updated.phone = phone.nilIfEmpty
+        updated.notes = notes.nilIfEmpty
+        return updated
     }
 }
 
@@ -87,4 +113,24 @@ public struct JobForm: Sendable {
     public var dueDate = ""
     public var notes = ""
     public init() {}
+
+    public init(from job: Job) {
+        projectId = job.projectId; kind = job.kind; title = job.title; status = job.status
+        quote = job.quote; deposit = job.deposit
+        dueDate = job.dueDate ?? ""; notes = job.notes ?? ""
+    }
+
+    /// `job` with this form's fields; its id, client and creation date are kept.
+    public func applied(to job: Job) -> Job {
+        var updated = job
+        updated.projectId = projectId
+        updated.kind      = kind
+        updated.title     = title
+        updated.status    = status
+        updated.quote     = quote
+        updated.deposit   = deposit
+        updated.dueDate   = dueDate.nilIfEmpty
+        updated.notes     = notes.nilIfEmpty
+        return updated
+    }
 }

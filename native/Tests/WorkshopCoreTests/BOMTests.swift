@@ -79,11 +79,11 @@ private func stockForm(_ category: String, _ value: String, quantity: Int) -> Co
 
         var form = BOMItemForm(from: item)
         form.quantity = 2
-        await store.updateBOMItem(form.applied(to: item))
+        try await store.updateBOMItem(form.applied(to: item))
 
         #expect(store.error == nil)
         #expect(store.buildTiers?.ready.contains { $0.projectId == project.id } == false)
-        #expect(await store.bomItems(for: project).first?.quantity == 2)
+        #expect(store.bomItems(for: project).first?.quantity == 2)
     }
 }
 
@@ -121,8 +121,9 @@ private func stockForm(_ category: String, _ value: String, quantity: Int) -> Co
 
     @Test func optionalPartsAndEnclosureDoNotBlockABuild() async throws {
         let count = try await missing(
-            bom: [bomForm("diode", "1N4148", optional: true), bomForm("enclosure", "125B")],
-            stock: [])
+            bom: [bomForm("resistor", "10k"), bomForm("diode", "1N4148", optional: true),
+                  bomForm("enclosure", "125B")],
+            stock: [stockForm("resistor", "10k", quantity: 1)])
         #expect(count == 0)
     }
 }
